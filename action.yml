@@ -1,1262 +1,523 @@
-name: Miso PR Review
-description: Review pull requests with OpenAI- or Anthropic-compatible models and post an optional sticky comment.
-
+# Generated from contracts/action-v3.yml by scripts/generate-action-yml.mjs.
+# Edit the contract, then regenerate.
+name: Kanmon PR Review
+description: AI pull request reviews with any OpenAI- or Anthropic-compatible model, cloud or self-hosted, grounded in the code.
+author: misospace
+branding:
+  icon: git-pull-request
+  color: orange
 inputs:
-  github_token:
-    description: GitHub token for PR and API access
-    required: true
+  github-token:
+    description: GitHub token for PR and API access. Defaults to the workflow's own token.
+    required: false
+    default: "${{ github.token }}"
   repo:
     description: Repository in owner/name format. Defaults to the current workflow repository.
     required: false
     default: ""
-  pr_number:
+  pr-number:
     description: Pull request number. Defaults to the current pull_request event number.
     required: false
     default: ""
-  ai_base_url:
+  ai-base-url:
     description: Base URL of the primary AI API
     required: true
-  ai_api_format:
+  ai-api-format:
     description: API request/response format for the primary AI endpoint (openai or anthropic)
     required: false
-    default: openai
-  ai_model:
+    default: "openai"
+  ai-model:
     description: Model name for the primary analysis pass
     required: true
-  ai_api_key:
+  ai-api-key:
     description: Optional API key for the primary AI endpoint
     required: false
     default: ""
-  ai_max_tokens:
-    description: >-
-      Maximum completion tokens for the primary and fallback final review calls.
-      Default 8192. Reasoning models that emit a thinking channel need this
-      headroom — too low a cap is consumed by reasoning, leaving empty content
-      with finish_reason=length, so the verdict JSON fails to parse and the
-      review needlessly escalates or fails. Raise further (e.g. 16000) for
-      verbose reasoning models.
+  ai-max-tokens:
+    description: Maximum completion tokens for the primary and fallback final review calls. Default 16384. Reasoning models that emit a thinking channel need this headroom — too low a cap is consumed by reasoning, leaving empty content with finish_reason=length, so the verdict JSON fails to parse and the review needlessly fails.
     required: false
-    default: "8192"
-  ai_temperature:
-    description: >-
-      Sampling temperature for the review model. Default "0.1". Set to an empty string to
-      omit the field entirely (some newer cloud models reject any non-default temperature).
+    default: "16384"
+  ai-temperature:
+    description: Sampling temperature for the review model. Default "0.1". Set to an empty string to omit the field entirely (some newer cloud models reject any non-default temperature).
     required: false
     default: "0.1"
-  ai_response_format:
-    description: >-
-      Structured-output mode for OpenAI-compatible endpoints (including LiteLLM): off (default),
-      json_object, or json_schema (enforces a verdict/review_markdown schema). Ignored for the
-      anthropic format. Improves output reliability with smaller local models. Applies to both
-      the primary and fallback review calls.
+  ai-response-format:
+    description: "Structured-output mode: off (default), json_object, or json_schema (enforces a verdict/review_markdown schema). OpenAI-compatible endpoints (including LiteLLM) receive it as response_format. For the anthropic format nothing is sent by default: json_schema is enforced natively (output_config.format) only under the lane's ai-anthropic-structured-output-support opt-in, json_object has no Anthropic-native equivalent and stays prompt-only — either way the run logs what was actually enforced and a capability mismatch 400 is retried once without the parameter. Improves output reliability with smaller local models. Acts as the base/default for ai-primary-response-format and ai-fallback-response-format: an unset lane override inherits this value rather than forcing off."
     required: false
     default: "off"
-  ai_tokens_param:
-    description: >-
-      Token-limit field name for OpenAI-compatible requests: max_tokens (default) or
-      max_completion_tokens (required by newer OpenAI reasoning models). Ignored for anthropic.
+  ai-primary-response-format:
+    description: Primary-lane override for the response_format mode (off, json_object, or json_schema). Empty (the default) inherits ai-response-format, so existing single-value workflows stay request-byte compatible. Empty/unset is not coerced to off — a primary model known to reject response_format can be pinned to off here while the fallback lane keeps its structured-output selection. On the anthropic format json_schema is enforced only with ai-anthropic-structured-output-support; json_object stays prompt-only. Never silently translated between modes.
+    required: false
+    default: ""
+  ai-fallback-response-format:
+    description: Fallback-lane override for the response_format mode (off, json_object, or json_schema). Empty (the default) inherits ai-response-format. The fallback lane is availability recovery, not quality escalation (#965); this input is the per-lane choice, not a promotion. On the anthropic format json_schema is enforced only with ai-fallback-anthropic-structured-output-support; json_object stays prompt-only.
+    required: false
+    default: ""
+  ai-reasoning-effort:
+    description: "Base reasoning effort for model calls. Free-form, bounded string (lowercase letters, digits, '-', and '_'; up to 32 characters) passed through verbatim, because providers and proxies define their own effort vocabulary and none is imposed or clamped here. OpenAI-compatible endpoints receive it as reasoning_effort; Anthropic-compatible endpoints receive it as output_config.effort only under that lane's own Anthropic effort-support opt-in (ai-anthropic-effort-support for base/primary, ai-fallback-anthropic-effort-support). Empty (the default) omits the field entirely and leaves request bytes unchanged. Acts as the base/default for ai-primary-reasoning-effort and ai-fallback-reasoning-effort: an unset lane override inherits this value. A value that fails validation is dropped as unset with a warning naming the input."
+    required: false
+    default: ""
+  ai-primary-reasoning-effort:
+    description: Primary-lane override for the reasoning effort. Empty (the default) inherits ai-reasoning-effort, so existing single-value workflows stay request-byte compatible. Values are passed through verbatim like the base input.
+    required: false
+    default: ""
+  ai-anthropic-effort-support:
+    description: "Operator assertion that the configured Anthropic-compatible endpoint/proxy is known to accept output_config.effort. Scopes the base and primary lanes only; the fallback lane asserts its own endpoint (ai-fallback-anthropic-effort-support), so enabling it for one endpoint never silently enables it on another. Default false: Anthropic-format requests never carry an effort field, even when an effort is configured — and a configured-but-inactive effort is reported as NOT sent rather than logged as applied. Set true only after confirming the endpoint accepts it. The action never sends OpenAI's reasoning_effort on the Anthropic wire family and never substitutes thinking: {\"type\": \"disabled\"} or an invented effort value. Ignored for the openai format."
+    required: false
+    default: "false"
+  ai-fallback-anthropic-effort-support:
+    description: "Operator assertion that the fallback lane's Anthropic-compatible endpoint/proxy is known to accept output_config.effort. Does NOT inherit ai-anthropic-effort-support: the fallback lane runs on its own ai-fallback-base-url, which may be a different Anthropic-compatible backend that was never asserted, so a capability assertion never crosses lanes (#1049 review). The fallback lane still inherits the base reasoning effort; this flag only decides whether that effort is actually sent to the fallback endpoint. Default false: fallback Anthropic requests carry no effort field even when one is configured, and the run logs a warning naming this input. Ignored for the openai format."
+    required: false
+    default: "false"
+  ai-fallback-reasoning-effort:
+    description: "Fallback-lane override for the reasoning effort. Empty (the default) inherits ai-reasoning-effort, so existing single-value workflows stay request-byte compatible — the fallback lane is availability recovery, never quality escalation (#965). Values are free-form, bounded (lowercase letters, digits, '-', and '_'; up to 32 characters), passed through verbatim like ai-reasoning-effort; a value that fails shape is dropped as unset and the lane then inherits the base, with the drop announced by key. On Anthropic fallback requests the effort is sent as output_config.effort ONLY when ai-fallback-anthropic-effort-support: true is set — other lanes' true flags do NOT authorize fallback, exactly like the per-lane effort opt-in itself. Operator-only: never repo-configurable, matching the other ai-fallback-* reasoning inputs."
+    required: false
+    default: ""
+  ai-anthropic-structured-output-support:
+    description: "Operator assertion that the configured Anthropic-compatible endpoint/proxy is known to accept Anthropic-native structured output (output_config.format with the verdict/review_markdown JSON schema). Scopes the base and primary lanes only; the fallback lane asserts its own endpoint (ai-fallback-anthropic-structured-output-support), so enabling it for one endpoint never silently enables it on another. Default false: Anthropic-format requests carry no structured-output parameter, even when ai-response-format resolved to json_schema — the JSON contract is prompt-only, and the run logs that truthfully instead of implying the parameter was sent. json_object has no Anthropic-native equivalent and is never sent or translated on this wire family regardless of this flag. If the assertion turns out wrong (an HTTP 400 naming the parameter), the request is retried once WITHOUT it so the review degrades to prompted JSON rather than failing. Set true only after confirming the endpoint accepts output_config.format. Ignored for the openai format."
+    required: false
+    default: "false"
+  ai-fallback-anthropic-structured-output-support:
+    description: "Operator assertion that the fallback lane's Anthropic-compatible endpoint/proxy is known to accept output_config.format structured output. Does NOT inherit ai-anthropic-structured-output-support: the fallback lane runs on its own ai-fallback-base-url, which may be a different Anthropic-compatible backend that was never asserted. Default false: fallback Anthropic requests carry no structured-output parameter even when the lane resolved json_schema, and the run logs a warning naming this input. A wrong assertion degrades safely: one retry without the parameter. Ignored for the openai format."
+    required: false
+    default: "false"
+  ai-tokens-param:
+    description: "Token-limit field name for OpenAI-compatible requests: max_tokens (default) or max_completion_tokens (required by newer OpenAI reasoning models). Ignored for anthropic."
     required: false
     default: "max_tokens"
-  anthropic_version:
+  anthropic-version:
     description: Anthropic API version header used when ai_api_format or ai_fallback_api_format is anthropic
     required: false
     default: "2023-06-01"
-  ai_fallback_base_url:
+  ai-extra-headers:
+    description: "Multi-line 'Name: value' pairs merged into every outbound AI provider request (primary, smart, fallback, and specialist lanes; both anthropic and openai formats), e.g. set 'x-litellm-session-id' to the workflow's github.run_id value (interpolate it in the calling workflow, never as a literal GitHub expression here: GitHub evaluates expressions inside action.yml at load time and fails the run) to group one run's calls in a proxy cost log. Header names are sent case-preserved; empty (the default) sends exactly the headers the action always sent. Malformed lines, control characters, non-latin1 values, duplicate names, and names colliding with the action's own transport or connection-framing headers (x-api-key, Authorization, anthropic-version, Content-Type, Accept, Accept-Encoding, Host, Content-Length, Connection, Keep-Alive, TE, Trailer, Transfer-Encoding, Upgrade, __proto__) are rejected at startup. The whole input is treated as sensitive: header values are redacted from configuration dumps, including the debug config command, and are masked out of provider error text. The review fingerprint treats ephemeral correlation/session/trace headers (a name ending in -session-id, -request-id, -correlation-id, -trace-id, -span-id or -run-id, or one of traceparent, tracestate, x-b3-traceid, x-b3-spanid, x-b3-parentspanid, sentry-trace, x-sentry-trace) as name-only, so a per-run correlation value never invalidates a cached review; every other header participates by name plus a one-way digest of its value, so changing a value (e.g. swapping one anthropic-beta token for another) does force a fresh review. No raw header value ever enters the fingerprint as text."
+    required: false
+    default: ""
+  ai-fallback-base-url:
     description: Optional base URL of a fallback AI API; defaults to ai_base_url when blank
     required: false
     default: ""
-  ai_fallback_api_format:
+  ai-fallback-api-format:
     description: Fallback API request/response format; defaults to ai_api_format when blank
     required: false
     default: ""
-  ai_fallback_model:
+  ai-fallback-model:
     description: Optional model name for the fallback analysis pass
     required: false
     default: ""
-  ai_fallback_api_key:
+  ai-fallback-api-key:
     description: Optional API key for the fallback endpoint; defaults to ai_api_key when blank
     required: false
     default: ""
-  ai_primary_retries:
-    description: Number of retries for the primary model
+  ai-primary-retries:
+    description: Total-attempt budget for the primary model; an ambiguous transport failure buys at most one short retry regardless (#1305), so values above 2 add nothing
     required: false
     default: "8"
-  ai_primary_retry_delay_sec:
-    description: Delay between primary retries in seconds
+  ai-primary-retry-delay-sec:
+    description: Delay between primary retries in seconds; tier retry sleeps are capped at 5 seconds (#1305), so larger values are not waited
     required: false
     default: "15"
-  on_model_failure:
-    description: >-
-      Behavior when both primary and fallback models fail to return a usable review.
-      'fail' (default) fails the action step. 'notice' instead posts a visible
-      request_changes notice explaining the review could not run (never auto-approves),
-      so reviewers see an explanation instead of only a red check.
+  on-model-failure:
+    description: "Behavior when the review produces no usable verdict — both model lanes fail, or source acquisition is refused before any model call. 'notice' (default) posts a visible notice explaining the review could not run: the canonical machine-unavailable outcome (#1994), with verdict output 'unavailable', verdict-source 'none', no findings, and no certification — it never auto-approves, never becomes a native approve/change-request, and never fails the fail-on-request-changes gate. 'fail' fails the action step instead."
     required: false
-    default: "fail"
-  fail_on_request_changes:
-    description: >-
-      If true, fail the action step when the final verdict is request_changes,
-      so the review can act as a CI merge gate without a GitHub App. The gate
-      runs after publishing, so the review comment and inline findings still
-      land on the PR. It reads the same final verdict the `verdict` output
-      reports (post-verdict_policy, post-evidence-blocker and tool-failure
-      enforcement), not the raw model verdict. on_model_failure=notice still
-      passes: a model outage produces no verdict and must not wedge merges.
-      Default false — existing consumers see no behaviour change.
+    default: "notice"
+  fail-on-request-changes:
+    description: "If true, fail the action step when the final verdict is request_changes, so the review can act as a CI merge gate without a GitHub App. The gate runs after publishing, so the review comment and inline findings still land on the PR. It reads the same final verdict the `verdict` output reports (post-verdict_policy), not the raw model verdict. on_model_failure=notice still passes: a model outage produces no verdict and must not wedge merges. Default false — existing consumers see no behaviour change. A degraded review warns and passes only in the narrow cases listed under fail-on-degraded-review; set that input to true to fail on those too."
     required: false
     default: "false"
-  verdict_policy:
-    description: >-
-      How the final verdict is decided. 'model' (default) uses the model's own verdict.
-      'findings_severity_gated' preserves request_changes from the model and escalates
-      approve to request_changes when any blocker-severity finding exists. Non-blocker
-      findings never weaken a model rejection. Enforcement settings (evidence blockers,
-      tool failure) still apply afterwards and can force request_changes.
-    required: false
-    default: "model"
-  inline_findings:
-    description: >-
-      If true, structured findings that anchor to a line in the PR diff are attached as
-      native line-anchored review comments when publishing with publish_mode=review_comment
-      or review_verdict. Findings that cannot be anchored stay in the review body only.
-      Default false — no inline comments. Ignored for publish_mode=comment.
+  fail-on-degraded-review:
+    description: "If true, the fail-on-request-changes gate also fails a degraded review that would otherwise warn and pass. Default false. The exemption is deliberately narrow and provenance-aware: it applies only when the blocking verdict came from the model, and only in two cases — the verdict is the on-model-failure=notice, or the review ran on the fallback model with no evidence gathered. A primary review that gathered no evidence still fails the gate, and a request_changes forced by a deterministic layer (an incomplete requirement trace, unmet mandatory requirements, or a verdict-policy escalation) fails the gate regardless of this input. Ignored unless fail-on-request-changes is true."
     required: false
     default: "false"
-  inline_findings_max:
+  verdict-policy:
+    description: "How the final verdict is decided. 'strict' (the v3 default, #811) derives the published verdict deterministically from the normalized still-open findings and required-check coverage: request_changes only when at least one still-open finding is blocker or major; otherwise approve. The metadata marker's review_result distinguishes clean (no open findings, coverage complete), findings (minor/info-only findings) and partial (coverage gap), and the findings plus the coverage gap render at the top of the published review. The model's verdict is an input, not the final answer: when the policy overrides it, the review says so in one line. 'model' keeps the v2 passthrough for consumers that gate merges on the model's own verdict — set it to opt out of the strict mapping. 'findings_severity_gated' keeps its v2 behavior: request_changes from the model is preserved and approve escalates to request_changes when any blocker-severity finding exists."
+    required: false
+    default: "strict"
+  inline-findings:
+    description: If true (default), structured findings that anchor to a line in the PR diff are attached as native line-anchored review comments when publishing with publish-mode=review_comment or review_verdict. Findings that cannot be anchored stay in the review body only. Ignored for publish-mode=comment.
+    required: false
+    default: "true"
+  inline-findings-max:
     description: Maximum inline review comments attached per review when inline_findings=true.
     required: false
     default: "20"
-  validate_required_checks:
-    description: >-
-      Whether to validate the final review against the classifier's must_check items.
-      'auto' (default) validates whenever must_check is non-empty; 'true' and 'false'
-      force it on or off. Validation is deterministic keyword matching — it catches
-      reviews that never discussed a required check, not incorrect discussion.
+  validate-required-checks:
+    description: "Whether to validate the final review against the classifier's must_check items. 'auto' (default) validates whenever must_check is non-empty; 'true' and 'false' force it on or off. Since #750, validation is structured-first: the verdict's required_check_dispositions are folded against the deterministic check list, and a verdict carrying no usable dispositions leaves every check conservatively unresolved. The legacy v2 keyword match was removed (#1252); no keyword mention can substitute for a missing or malformed disposition. Under #1381 must_check items are also review-owned obligation rows; since #1505 forcing is status-based: an 'unmet' row (the check was performed and the requirement confirmed NOT satisfied) forces request_changes like a real blocking finding, while an 'unresolved' row marks the review partial/incomplete and withholds the trusted native approve at the publish boundary (a publish COMMENT, never a blocking request) — regardless of required-check-validation-mode. 'false' is the single operator opt-out that removes them from the obligation contract at both the harness and the engine."
     required: false
     default: "auto"
-  required_check_validation_mode:
-    description: >-
-      What to do when required checks are unaddressed. 'warn' (default) appends an
-      'Unaddressed required checks' section to the published review. 'fail' also forces
-      a request_changes verdict. 'metadata_only' records the result (required_checks
-      output and metadata marker) without changing the published review.
+  required-check-validation-mode:
+    description: What to do when required checks are unresolved or undispositioned. 'warn' (default) appends an 'Unaddressed required checks' section to the published review. 'fail' also forces a request_changes verdict. 'metadata_only' records the result (required_checks output and metadata marker) without changing the published review.
     required: false
     default: "warn"
-  review_routing_mode:
-    description: >-
-      Route PR reviews between the primary and smart models based on the
-      deterministic classification. 'off' (default) preserves existing
-      primary/fallback behavior. 'auto' sends PRs whose pr_kind or risk_flags
-      match escalate_on_risk_flags to the smart model (when one is configured)
-      and keeps everything else on the primary model.
-    required: false
-    default: "off"
-  ai_primary_model:
-    description: Model for the primary review route when review_routing_mode=auto. Defaults to ai_model.
+  ai-primary-model:
+    description: Model for the primary review lane. Defaults to ai_model.
     required: false
     default: ""
-  ai_primary_base_url:
-    description: Base URL for the primary route model. Defaults to ai_base_url.
+  ai-primary-base-url:
+    description: Base URL for the primary lane. Defaults to ai_base_url.
     required: false
     default: ""
-  ai_primary_api_format:
-    description: API format for the primary route model (openai or anthropic). Defaults to ai_api_format.
+  ai-primary-api-format:
+    description: API format for the primary lane (openai or anthropic). Defaults to ai_api_format.
     required: false
     default: ""
-  ai_primary_api_key:
-    description: API key for the primary route model. Defaults to ai_api_key.
+  ai-primary-api-key:
+    description: API key for the primary lane. Defaults to ai_api_key.
     required: false
     default: ""
-  ai_smart_model:
-    description: "Opt-in smarter model for high-risk reviews (review_routing_mode=auto). With no smart model set, auto-routing stays on the primary model and never escalates. The fallback model is NEVER an escalation target — it only catches a primary-availability failure."
-    required: false
-    default: ""
-  ai_smart_base_url:
-    description: Base URL for the smart model. Defaults to ai_base_url.
-    required: false
-    default: ""
-  ai_smart_api_format:
-    description: API format for the smart model (openai or anthropic). Defaults to ai_api_format.
-    required: false
-    default: ""
-  ai_smart_api_key:
-    description: API key for the smart model. Defaults to ai_api_key.
-    required: false
-    default: ""
-  escalate_on_risk_flags:
-    description: >-
-      Comma-separated pr_kind / risk_flag names that route directly to the smart model
-      when review_routing_mode=auto. Matched against route_signals — linked-issue flags
-      and file-based signals backed by an actual changed filename — so a benign PR whose
-      diff merely mentions a pattern (e.g. os.path) does not route.
-    required: false
-    default: "linked_security_issue,linked_priority_p0,linked_priority_p1,auth_changes,public_route_changes,file_serving_changes,path_handling_changes,secret_handling_changes,db_or_migration_changes"
-  escalate_on_incomplete_required_checks:
-    description: Escalate a primary-route review to the smart model when required checks are unaddressed (review_routing_mode=auto only). Off by default — a dependency/Renovate review that omits literal checklist phrases should not alone trigger smart escalation.
-    required: false
-    default: "false"
-  escalate_on_fast_request_changes:
-    description: Escalate a primary-route review to the smart model when its verdict is request_changes (review_routing_mode=auto only).
-    required: false
-    default: "true"
-  escalate_on_fast_low_confidence:
-    description: Escalate when the primary-route review is low-confidence — a stub review (below ~80 chars) or one carrying substantive Unknowns/Needs Verification content. Notes about unavailable CI, tests, or tool output alone do not trigger escalation. A concise, confident review is NOT escalated regardless of diff size. review_routing_mode=auto only.
-    required: false
-    default: "true"
-  escalate_on_tool_or_evidence_blockers:
-    description: >-
-      Escalate when evidence providers report blocker severity or every executed tool
-      request failed (review_routing_mode=auto only).
-    required: false
-    default: "true"
-  escalate_on_tool_planning_failure:
-    description: >-
-      Escalate when the tool harness planning call failed (review_routing_mode=auto only).
-      Off by default: a planning failure means the review ran with less evidence — the same
-      situation as tool_mode 'off' — not that the PR is risky. The failure is still recorded
-      in tool-harness.json and the step summary.
-    required: false
-    default: "false"
-  escalate_on_dirty_baseline:
-    description: >-
-      Escalate incremental reviews whose baseline review found issues (review_routing_mode=auto
-      only). Judging whether a delta resolves a previously-found blocker is exactly the
-      judgment worth running on the smart model.
-    required: false
-    default: "true"
-  ai_stream:
+  ai-stream:
     description: If true, use streaming responses to avoid timeouts behind proxies with short read timeouts (e.g. Cloudflare 100s edge timer)
     required: false
     default: "true"
-  ai_fallback_stream:
+  ai-fallback-stream:
     description: If set, overrides ai_stream for the fallback model; defaults to ai_stream value when blank
     required: false
     default: ""
-  allowed_source_hosts:
-    description: Comma-separated list of hosts allowed for linked source fetching
+  allowed-source-hosts:
+    description: "Comma-separated list of hosts allowed for linked source fetching. The dependency-evidence provenance obligation settles only from the dependency's authoritative registry document: for npm that is registry.npmjs.org / npmjs.com / www.npmjs.com (all in the default list so the organic npm bump settles from package pages fetched with web_fetch - the allowlist is exact-host and re-checked on every redirect hop, and the npm site redirects to www.npmjs.com, so both website spellings ship in the default; the published-package comparison reads exact version documents and tarballs only from registry.npmjs.org; set a restrictive override to withhold them - the published-package comparison then stays fail-closed unresolved), for a container image or OCI chart it is the registry catalog page on ghcr.io / hub.docker.com / docker.io / quay.io (in the default list so the organic image bump settles; the other catalog hosts - gcr.io, registry.k8s.io, mcr.microsoft.com, public.ecr.aws - are opt-in). With the needed host refused the provenance row stays fail-closed unresolved. How this list combines with the shipped defaults is allowed-source-hosts-mode. With the default 'overwrite' mode an explicit empty value means deny-all: every linked-source URL fetch and its GitHub metadata/prewarm fallback is refused, and web_fetch denies every host. Under 'append' an empty addition keeps the shipped defaults instead."
     required: false
-    default: github.com,api.github.com,gitlab.com,registry.terraform.io,artifacthub.io
-  linear_api_key:
+    default: "github.com,api.github.com,gitlab.com,registry.npmjs.org,npmjs.com,www.npmjs.com,registry.terraform.io,artifacthub.io,ghcr.io,hub.docker.com,docker.io,quay.io"
+  allowed-source-hosts-mode:
+    description: "How allowed-source-hosts combines with the default hosts this action ships. 'overwrite' (default) makes the configured list the entire allowlist, so a restrictive value withholds the canonical registry hosts exactly as it always has. 'append' keeps the shipped defaults and adds the configured hosts on top, deduplicated with the same exact-host normalization: the mode for trusting one more private registry (an internal OCI or npm mirror, say) without losing the canonical hosts, and it inherits hosts added to the shipped defaults by later releases. Omitted or empty additions leave the defaults untouched. Any other value fails the run at config load, before any request. Trusted operator workflow input only: never repository-configurable, so a repository config file can neither pick the mode nor widen the allowlist."
+    required: false
+    default: "overwrite"
+  related-code-context:
+    description: Include deterministic related-code context discovered from changed-file anchors
+    required: false
+    default: "true"
+  related-code-max-bytes:
+    description: Maximum bytes of related-code context included in the review corpus (values below 64 are clamped to 64)
+    required: false
+    default: "16000"
+  harness-obligations:
+    description: "Add harness-authored verification obligations (derived from related-code context) to the requirement ledger. Off by default: measured with no recall gain."
+    required: false
+    default: "false"
+  equivalent-paths:
+    description: Detect bounded groups of changed functions/methods that are alternate implementations of the same result (dispatcher branches, adapter siblings, or same-privileged-operation call sites) and give the correctness specialist a compact 'Equivalent Paths to Compare' hint listing each member's file:line, so it checks sibling paths for the same invariants the others enforce. Off by default until measured.
+    required: false
+    default: "false"
+  equivalent-paths-max-bytes:
+    description: Maximum bytes of the equivalent-paths section included in context
+    required: false
+    default: "6000"
+  syntax-context:
+    description: "Add a syntax-aware context section (whole touched declarations, definitions of referenced identifiers, callers of touched declarations) next to the lexical related-code context. Off by default: default enablement requires measured quality/token benefit, and the stage scans the local git worktree, so it is disabled on fork pull requests."
+    required: false
+    default: "false"
+  syntax-context-max-bytes:
+    description: Maximum bytes of the syntax-aware context section included in the review corpus (values outside 1-200000 rejected)
+    required: false
+    default: "8000"
+  syntax-context-provider:
+    description: Syntax provider used for the syntax-aware context section. The dependency-free structural provider is the default; an unknown id degrades to it with a recorded reason.
+    required: false
+    default: "structural"
+  linear-api-key:
     description: Optional Linear personal API key used to fetch issue/spec context from PR-title identifiers
     required: false
     default: ""
-  linear_issue_prefixes:
+  linear-issue-prefixes:
     description: Comma-separated Linear team keys recognized in PR titles (for example DST,LAB); empty disables the Linear adapter
     required: false
     default: ""
-  linear_issue_timeout_sec:
+  linear-issue-timeout-sec:
     description: Timeout in seconds for each Linear GraphQL issue lookup
     required: false
     default: "20"
-  linear_enable_for_forks:
+  linear-enable-for-forks:
     description: If true, allow private Linear issue context to be fetched and included for cross-repository PRs
     required: false
     default: "false"
-  system_prompt:
+  system-prompt:
     description: Optional system prompt override. When both this and system_prompt_file are set, the file content is read first and the inline value is appended (separated by two newlines), combining static repo conventions with per-PR steering.
     required: false
     default: ""
-  system_prompt_file:
-    description: Optional file path in the reviewed repository to use as the system prompt. When both this and system_prompt are set, the file content is read first and the inline system_prompt is appended (separated by two newlines).
+  system-prompt-file:
+    description: Optional file path in the reviewed repository to use as the system prompt, read from the PR's base ref (like the standards file) so a PR cannot rewrite the prompt that reviews it. When both this and system_prompt are set, the file content is read first and the inline system_prompt is appended (separated by two newlines).
     required: false
     default: ""
-  system_prompt_mode:
-    description: >-
-      How a supplied system_prompt / system_prompt_file combines with the bundled
-      default. 'replace' (default) uses the supplied prompt verbatim. 'append'
-      keeps the conditionally-assembled bundled default and appends the supplied
-      prompt as a repo-specific addendum — so consumers add conventions without
-      copying (and re-syncing) the whole default.
+  system-prompt-mode:
+    description: "How a supplied system_prompt / system_prompt_file combines with the bundled default. 'replace' (default) uses the supplied prompt verbatim (with one exception: when 'review-triage' is enabled, the triage question is always appended so the tri-state answer stays grounded — see #1003). 'append' keeps the conditionally-assembled bundled default and appends the supplied prompt as a repo-specific addendum — so consumers add conventions without copying (and re-syncing) the whole default."
     required: false
     default: "replace"
-  review_verbosity:
-    description: >-
-      Output-length dial for the bundled default prompt. 'normal' (default)
-      leaves the prompt unchanged. 'concise' adds a brevity fragment: a ~300-word
-      target, prose limited to blocker/major issues with minor/info left to the
-      findings array, no diff restatement, and Standards Compliance omitted unless
-      a convention is violated. must_check coverage and the Unknowns section are
-      explicitly exempt, so brevity cannot hide a gap. Applies only to the bundled
-      default — a replace-mode system_prompt override is used verbatim.
+  review-verbosity:
+    description: "Output-length dial for the bundled default prompt. 'normal' (default) leaves the prompt unchanged. 'concise' adds a brevity fragment: a ~300-word target, prose limited to blocker/major issues with minor/info left to the findings array, no diff restatement, and Standards Compliance omitted unless a convention is violated. must_check coverage and the Unknowns section are explicitly exempt, so brevity cannot hide a gap. Applies only to the bundled default — a replace-mode system_prompt override is used verbatim."
     required: false
     default: "normal"
-  standards_file:
+  upgrade-suggestions:
+    description: "Opt in to optional improvement suggestions on dependency-update reviews. When 'true', dependency-update pull requests (Helm chart, container image, package, GitHub Action, or platform/runtime upgrades — any author, recognized by the existing dependency classification) may receive at most two short suggestions in the review summary under an 'Optional improvements' heading. Each suggestion names a new upstream setting, API, or capability, points to the repository configuration or usage it would affect, and cites the upstream release or documentation supporting it. Suggestions are advisory: they stay out of findings, unknowns, inline review threads, and the remediation handoff, and missing evidence for one never produces an incomplete review or a request for changes. Pure rebuilds, lockfile-only churn, and digest-only updates receive none. Applies only to the bundled default prompt — a replace-mode system-prompt override is used verbatim. No extra review pass, service, or model call is dedicated to suggestions."
+    required: false
+    default: "false"
+  standards-file:
     description: Repository standards file path for conventions and policy context
     required: false
     default: ""
-  standards_file_candidates:
+  standards-file-candidates:
     description: Candidate files to auto-discover when standards_file is not set. First found is used.
     required: false
-    default: AGENTS.md,agents.md,CLAUDE.md,claude.md,.github/ai-review-rules.md,.github/ai-review-rules.txt
-  publish_review_comment:
-    description: If true, publish or update a PR comment with the generated review
+    default: "AGENTS.md,agents.md,CLAUDE.md,claude.md,.github/ai-review-rules.md,.github/ai-review-rules.txt"
+  publish-review-comment:
+    description: "DEPRECATED — accepted for backward compatibility but ignored: publication is decided by 'publish-mode' alone ('comment' publishes or updates the sticky PR comment with no legacy flag; #1158), and setting it to anything other than the default logs a deprecation warning. A workflow that set this to enable the sticky comment should select 'publish-mode: comment' instead and can drop the input."
     required: false
     default: "false"
-  publish_mode:
-    description: >-
-      Publish mode for the review verdict. 'comment' publishes a sticky PR comment (default).
-      'review_comment' uses GitHub's native PR review API to submit a non-blocking review comment.
-      'review_verdict' uses GitHub's native PR review API to submit approve/request_changes.
-      Requires permissions: pull-requests: write for review_comment and review_verdict modes.
+  publish-mode:
+    description: "Publish mode for the review. 'review_comment' (default) submits a non-blocking native PR review, so findings can anchor to diff lines. 'comment' publishes a sticky PR comment instead (no separate legacy flag is involved; #1158). 'review_verdict' publishes the final verdict natively: an 'approve' verdict becomes a native approval (same-repository PRs; cross-repository PRs additionally need approve-forks: true) and a 'request_changes' verdict becomes a native blocking request. 'review_blockers' publishes blocking requests only: a 'request_changes' verdict becomes a native blocking request, an 'approve' verdict is published as an advisory comment, and the mode never publishes an approval. review_comment, review_verdict and review_blockers need permissions: pull-requests: write."
     required: false
-    default: "comment"
-  allow_approve:
-    description: >-
-      If true and publish_mode=review_verdict, the model's approve verdict can be submitted as a
-      native approval. Defaults to false — approval is blocked unless explicitly enabled. WARNING:
-      native approvals can affect branch protection rules and automerge pipelines.
+    default: "review_comment"
+  allow-approve:
+    description: "DEPRECATED — accepted for backward compatibility but ignored: it no longer affects what is published, and setting it to anything other than the default logs a deprecation warning. Use 'publish-mode: review_verdict' to publish the final verdict (an 'approve' verdict becomes a native approval for same-repository PRs; cross-repository PRs additionally need approve-forks: true), or 'publish-mode: review_blockers' for blockers-only behavior (a native blocking request on blockers, never an approval)."
     required: false
     default: "false"
-  approve_forks:
-    description: >-
-      If true and publish_mode=review_verdict with allow_approve=true, native approvals are also
-      allowed for cross-repository (fork) PRs. Defaults to false — fork PRs are blocked from
-      approval even when allow_approve is set.
+  allow-repo-policy-overrides:
+    description: "If true, a repository config file may set policy inputs (marked repo-policy in the v3 contract: verdict policy, required-check validation, fail-on-request-changes, fail-on-degraded-review, system prompt mode) that the workflow left unset. Defaults to false, so a repository cannot loosen a gate its operator enforces. v3 only."
     required: false
     default: "false"
-  cleanup_previous_native_reviews:
-    description: >-
-      Mark previous managed native PR reviews as outdated/superseded before publishing a new
-      native review. Accepted values: `auto` (default, enables cleanup for review_comment and
-      review_verdict modes), `true`, or `false`. Cleanup only targets reviews created by this
-      action and carrying the managed marker. Dismissal of old approval/request-changes reviews
-      is attempted when permissions allow but is secondary to visual cleanup.
+  approve-forks:
+    description: "If true, native approvals are also allowed for cross-repository (fork) pull requests under 'publish-mode: review_verdict'. Defaults to false — fork PRs are published as advisory reviews. This is the explicit cross-repository approval opt-in; it is independent of the deprecated 'allow-approve' input."
+    required: false
+    default: "false"
+  cleanup-previous-native-reviews:
+    description: "Keep the pull request timeline readable by superseding previous managed native PR reviews. Accepted values: `auto` (default, enables cleanup for review_comment, review_verdict and review_blockers modes), `true`, or `false`. Cleanup only targets reviews created by this action and carrying the managed marker. After a newer review is published and verified at the current head, every older managed review from the same publishing identity stops being visible: stale `APPROVED`/`CHANGES_REQUESTED` verdicts are dismissed where permissions allow, and advisory review bodies are hidden where the forge supports it. This happens even when the new review is partial, its requirement trace is incomplete, or it was submitted through the fallback path."
     required: false
     default: "auto"
-  context_limit_mode:
+  upstream-link-mode:
+    description: "How upstream GitHub PR/issue/commit/compare URLs in the published review are handled. `inert` (default) rewrites them to plain text so GitHub never auto-links them. `togithub` rewrites them to https://togithub.com/... so they stay clickable without triggering notifications or cross-repository auto-linking. Shorthand references (owner/repo#123, bare #123) are inert in both modes."
+    required: false
+    default: "inert"
+  context-limit-mode:
     description: Context budget mode - normal (140k/70k/220k), low (80k/40k/120k), minimal (40k/20k/60k)
     required: false
-    default: normal
-  model_context_tokens:
-    description: >-
-      The model's real context window in tokens (e.g. 8192, 32768). When set,
-      corpus/diff/file byte budgets are derived from it (reserving ai_max_tokens
-      for output) instead of context_limit_mode — recommended for local models
-      whose windows are smaller than the named modes assume. Empty uses
-      context_limit_mode.
+    default: "normal"
+  model-context-tokens:
+    description: The model's real context window in tokens (e.g. 8192, 32768). When set, corpus/diff/file byte budgets are derived from it (reserving ai_max_tokens for output) instead of context_limit_mode — recommended for local models whose windows are smaller than the named modes assume. Empty uses context_limit_mode.
     required: false
     default: ""
-  enrichment_budget_sec:
+  primary-model-context-tokens:
+    description: Primary tier context window in tokens; empty inherits model_context_tokens/context_limit_mode
+    required: false
+    default: ""
+  fallback-model-context-tokens:
+    description: "Fallback model context window in tokens; empty inherits model_context_tokens. The fallback reuses the primary review corpus, so when this is set the shared corpus is sized to the smaller of the primary and fallback windows (#922). The recovery request re-truncates the corpus to min(120000 bytes, the derived fallback capacity) - the 120k-byte constant is the historical default corpus ceiling, kept even when the declared windows would admit more because fallback is availability recovery, not a larger-context retry (#1256, #940)."
+    required: false
+    default: ""
+  primary-request-shape:
+    description: Primary request layout (default or trailing_task)
+    required: false
+    default: "default"
+  repo-map-context:
+    description: Include a bounded deterministic map of Git-tracked repository structure in the review corpus and native-loop planning context
+    required: false
+    default: "true"
+  repo-map-max-bytes:
+    description: Maximum UTF-8 bytes for the repository-map Markdown artifact and planning slot
+    required: false
+    default: "12000"
+  pr-thread-context:
+    description: Include bounded recent PR conversation comments (thread context) in the review corpus, with the action's own managed comments filtered out
+    required: false
+    default: "true"
+  pr-thread-max-bytes:
+    description: Maximum UTF-8 bytes of PR-thread context in the review corpus (whole comments are dropped to fit; values above 200000 are rejected)
+    required: false
+    default: "8000"
+  review-threads-context:
+    description: Include unresolved inline review threads (the action's earlier findings and the replies to them) in the review corpus; the reviewer must disposition each listed thread
+    required: false
+    default: "true"
+  review-threads-max-bytes:
+    description: Maximum UTF-8 bytes of review-thread context in the review corpus (whole threads are dropped to fit; values above 200000 are rejected)
+    required: false
+    default: "8000"
+  review-triage:
+    description: "Opt-in human-review triage (#1003): the reviewer additionally answers whether this change needs a specialized/owning human review, as 'not_required', 'required', or 'unknown' (fail-closed: any missing, malformed or unrecognized answer is 'unknown', and a 'not_required' with no usable supporting reason is also 'unknown'). The escalation policy comes from the repository's trusted instruction files already in context; triage never names a reviewer, never requests one, and never changes the verdict, findings, or any tool, evidence or fork access. Publishes review-triage-decision and review-triage-reason, and adds a short section to the published review and the step summary. Off by default: disabled means the outputs stay empty."
+    required: false
+    default: "false"
+  review-triage-routing-mode:
+    description: "Optional deterministic reviewer-routing layer on top of #1003 human-review triage: 'off' (default), 'advisory', or 'request'. Only meaningful when review-triage is enabled. The model chooses only from the logical routing targets declared in the trusted base-ref file .github/pr-reviewer-routing.yml; deterministic action code maps those ids to concrete GitHub users/teams. 'advisory' computes and publishes the routing plan but never mutates the forge (safe dogfooding); 'request' additively requests the configured reviewers when triage says required. The model can never emit a GitHub user or team, requests are idempotent and never remove existing reviewers, and an unknown/unconfigured target or any uncertain state causes no mutation. Never mutates on fork pull requests. Reviewer requests are GitHub-only; Forgejo degrades to request_failed with no mutation. Publishes review-triage-routing."
+    required: false
+    default: "off"
+  enrichment-budget-sec:
     description: Maximum seconds to spend on enrichment (linked source fetching, release metadata, ghcr.io lookups). Exceeding the budget stops further enrichment. Default 60.
     required: false
     default: "60"
-  image_digest_budget_sec:
-    description: Maximum seconds to spend on image digest provenance lookups (registry tokens, manifests, revision compares). 0 disables the budget. Default 60.
+  repository-skills:
+    description: Opt in to discovering bounded .agents/skills/*/SKILL.md guidance from the trusted PR base. In native_loop, the model may read relevant skills on demand; this never enables tools or changes deterministic review policy. Disabled for fork PRs.
     required: false
-    default: "60"
-  evidence_providers_file:
-    description: Optional JSON file in the reviewed repository that defines evidence providers to run before review
+    default: "false"
+  repository-skill-path:
+    description: Optional exact trusted-base .agents/skills/<name>/SKILL.md path to include as a bounded corpus addendum when native-loop tools are off. Must exist in the trusted base; never reads PR-head content.
     required: false
     default: ""
-  evidence_provider_timeout_sec:
-    description: Default timeout in seconds for each evidence provider command
+  tool-loop-wall-clock-sec:
+    description: Wall-clock ceiling in seconds for the whole tool-loop exchange (all model round-trips plus tool execution). Clamped to 10..900 seconds — an explicit value above 900 is capped at the hard ceiling, and one below 10 is raised to the floor.
     required: false
-    default: "30"
-  evidence_provider_max_output_bytes:
-    description: Maximum stdout or stderr bytes captured per evidence provider command
+    default: "600"
+  tool-max-requests:
+    description: Maximum number of tool requests the harness executes when the tool loop runs. Empty resolves the primary-lane budget (#701) — 40 — then scales upward for PR size (#810) up to the hard ceiling of 50. The explicit primary-tool-max-requests outranks tool-max-requests; tool-max-requests otherwise overrides the derived budget. Wall-clock and round limits still bind.
     required: false
-    default: "20000"
-  evidence_provider_parallelism:
-    description: Maximum evidence provider commands run concurrently. Set 1 to force serial execution when providers contend on shared files. Default 4.
+    default: ""
+  primary-tool-max-requests:
+    description: Request budget for the primary lane, bounded to 1..50. Outranks tool_max_requests. Empty uses the shared setting if set. Otherwise the primary budget starts at 40 and scales with changed files and lines up to 50.
     required: false
-    default: "4"
-  evidence_blocker_enforcement:
-    description: If true, force request_changes when any evidence provider reports blocker severity
+    default: ""
+  tool-max-rounds:
+    description: Investigation rounds in the native loop. Empty resolves to 4 before scaling with the tool-call budget, up to 32 rounds. An explicit value clamps to 1..6 before doubling, up to 12 investigation rounds. The closing verdict and its one format repair use the reserved closing budget in the same conversation.
     required: false
-    default: "false"
-  evidence_enable_for_forks:
-    description: If true, allow evidence providers to run on cross-repository pull requests
+    default: ""
+  tool-turn-timeout-sec:
+    description: Timeout in seconds for each model turn, including transport retries. Defaults to 180. The time remaining for the review can shorten this timeout.
     required: false
-    default: "false"
-  tool_mode:
-    description: >-
-      Optional tool harness mode: "off" (no evidence tools) or "native_loop". With
-      native_loop the model uses its native tool-calling API — it holds the tool
-      schemas and decides each next read-only call from the previous result, enabling
-      multi-hop evidence chains. A model that never emits a tool call degrades to a
-      corpus-only review (the verdict is still produced). Loop turns stream by default
-      (controlled by ai_stream) so long turns don't time out behind a short-idle proxy;
-      a stream that can't be reassembled is retried non-streamed for that turn. Budgets:
-      tool_max_requests, tool_max_rounds, and tool_loop_wall_clock_sec. (The legacy
-      plan_execute_once / plan_execute_loop planner modes were removed in 2.0; a stale
-      value is treated as "off".)
+    default: "180"
+  tool-corpus-max-bytes:
+    description: "Maximum corpus bytes passed into the native_loop conversation's first turn. Empty (the default) resolves to 50000. When primary-model-context-tokens / fallback-model-context-tokens / model-context-tokens declares a window, it derives from it instead: normally about 45% of the window in bytes (up to 600000 bytes), and lower for small windows, since it never exceeds ~60% of the input sizing allowance after the per-turn completion, framing, and advertised tool-schema reserves are taken (#922). An explicit value is an operator override and is used as-is, even beyond that envelope; the operator is then responsible for fitting the model's window."
     required: false
-    default: "off"
-  tool_loop_wall_clock_sec:
-    description: >-
-      Wall-clock ceiling in seconds for the whole tool_mode=native_loop exchange
-      (all model round-trips plus tool execution). Ignored for other modes.
+    default: ""
+  tool-max-tokens-per-turn:
+    description: Maximum completion tokens for an investigation turn, default 16384. The closing verdict uses ai-max-tokens.
     required: false
-    default: "120"
-  tool_loop_summarize:
-    description: >-
-      When "true", tool_mode=native_loop folds the oldest tool results into a
-      model-generated evidence digest once the conversation outgrows its context
-      budget, instead of blunt-truncating them — preserving salient facts
-      (versions, paths, URLs, findings) in fewer tokens at the cost of one extra
-      model call per compaction. Off by default (truncation). Ignored for other
-      modes.
+    default: "16384"
+  tool-max-response-bytes:
+    description: "Maximum bytes captured from each tool execution result. Empty (the default) resolves to 12000. With a declared context window it derives from it instead: normally about 2% of the window (up to 64000 bytes), and lower for small windows, since it never exceeds ~8% of the input sizing allowance (#922). An explicit value is an operator override and is used as-is, even beyond that envelope; the operator is then responsible for fitting the model's window."
     required: false
-    default: "false"
-  tool_loop_summarize_max_tokens:
-    description: >-
-      Maximum completion tokens for each result-summarization call when
-      tool_loop_summarize is enabled. Keep it small — the digest should be terse.
-    required: false
-    default: "512"
-  tool_evidence_memory:
-    description: >-
-      Carry the evidence a tool_mode=native_loop review gathers across
-      incremental reviews of the same PR. The review stores a compact digest of
-      what it read/fetched in its metadata marker; the next incremental review
-      reuses it (re-verifying only what the delta touched) instead of
-      re-gathering from scratch. On by default; set "false" to disable. No
-      effect on full reviews or non-native modes.
-    required: false
-    default: "true"
-  tool_max_requests:
-    description: Maximum number of tool requests the harness executes when tool_mode is enabled
-    required: false
-    default: "4"
-  tool_max_rounds:
-    description: >-
-      Round budget for tool_mode=native_loop, where a round is a single model turn:
-      the loop allows up to twice this value (capped at 8) to leave room for
-      one-call-per-turn chains and repair turns. Ignored when tool_mode=off.
-    required: false
-    default: "3"
-  tool_planning_timeout_sec:
-    description: Timeout in seconds for the model planning call used by tool harness. Set generously for local models with slow prompt eval; native_loop streams turns by default (ai_stream) to avoid short-idle-proxy timeouts.
-    required: false
-    default: "60"
-  tool_planning_max_context_bytes:
-    description: Maximum corpus bytes passed to the planning model
-    required: false
-    default: "50000"
-  tool_planning_max_tokens:
-    description: Maximum completion tokens for tool harness planning model call
-    required: false
-    default: "400"
-  tool_max_response_bytes:
-    description: Maximum bytes captured from each tool execution result
-    required: false
-    default: "12000"
-  tool_allowed_gh_api_repos:
+    default: ""
+  tool-allowed-gh-api-repos:
     description: Comma-separated owner/repo list allowed for gh_api tool requests; use * to allow any repo still permitted by the path allowlist (empty means current repo only)
     required: false
     default: ""
-  tool_request_timeout_sec:
+  tool-request-timeout-sec:
     description: Timeout in seconds for each tool request execution
     required: false
     default: "20"
-  search_url:
-    description: >-
-      Search-engine endpoint (e.g. a SearXNG instance's /search URL) that
-      enables the read-only web_search tool in the native tool loop. When set,
-      the model can search for a page (release notes, a support/compatibility
-      matrix) and then web_fetch the best result — useful when it doesn't know
-      the exact URL. Empty (default) leaves web_search un-advertised. The model
-      supplies only the query; the host is fixed by this setting. Subject to
-      the same fork gating as the rest of the tool harness.
+  search-url:
+    description: Set the final search endpoint (for example, the /search URL of a SearXNG instance) to enable web_search. Kanmon sends the model's query to this endpoint and rejects all redirects, including redirects on the same host. An empty value (default) disables search. Fork reviews cannot use search.
     required: false
     default: ""
-  tool_max_search_results:
-    description: Maximum results returned per web_search call
+  tool-max-search-results:
+    description: Maximum results returned per web_search call; bounded to 1..15
     required: false
     default: "5"
-  tool_failure_enforcement:
-    description: If true, force request_changes when tool harness planning fails
-    required: false
-    default: "false"
-  tool_min_successful_requests:
-    description: Minimum number of successful tool requests required when tool failure enforcement is enabled
-    required: false
-    default: "0"
-  tool_enable_for_forks:
-    description: If true, allow the tool harness to run on cross-repository pull requests
-    required: false
-    default: "false"
-  tool_mcp_servers:
-    description: >-
-      Optional allowlist of read-only MCP servers for tool_mode=native_loop, as a
-      newline/comma list of name=url (e.g. konflate=https://konflate.example/mcp).
-      Their read-verb tools (list/get/read/…) are advertised as
-      mcp__<name>__<tool> (double underscores); write-verb tools are refused.
-      Empty = off (default).
-      Fork-gated like the rest of the harness (tool_enable_for_forks). Only
-      host-bearing http(s) URLs are accepted (HTTPS recommended); other schemes
-      are dropped.
-    required: false
-    default: ""
-  tool_mcp_token:
-    description: Optional bearer token sent to every configured MCP server (tool_mcp_servers)
-    required: false
-    default: ""
-  tool_mcp_name_prefixes:
-    description: >-
-      Comma-separated list of tool name prefixes to strip before the
-      read-only verb check (e.g. toolhive workload prefixes from
-      `prefixFormat: "{workload}_"`). Empty preserves the default-deny
-      boundary.
-    required: false
-    default: ""
-  ai_request_timeout_sec:
+  ai-request-timeout-sec:
     description: Timeout in seconds for the primary model API request (curl --max-time)
     required: false
     default: "300"
-  ai_connect_timeout_sec:
+  ai-connect-timeout-sec:
     description: Timeout in seconds for the primary model API connection (curl --connect-timeout)
     required: false
     default: "30"
-  ai_fallback_request_timeout_sec:
+  ai-fallback-request-timeout-sec:
     description: Timeout in seconds for the fallback model API request (curl --max-time). Defaults to ai_request_timeout_sec when blank.
     required: false
     default: ""
-  ai_fallback_connect_timeout_sec:
+  ai-fallback-connect-timeout-sec:
     description: Timeout in seconds for the fallback model API connection (curl --connect-timeout). Defaults to ai_connect_timeout_sec when blank.
     required: false
     default: ""
   platform:
-    description: >-
-      Target hosting platform for API capability gating and backend selection.
-      'auto' (default) detects from GITHUB_SERVER_URL and FORGEJO_API_URL:
-      non-github.com hosts or FORGEJO_API_URL set resolves to 'forgejo';
-      otherwise 'github'. Set 'forgejo' or 'github' explicitly to override
-      auto-detection. On Forgejo, features requiring GitHub GraphQL (thread
-      resolution, review minimization) degrade gracefully with a log line;
-      the REST backend handles core PR operations. Linked-source enrichment
-      always targets github.com regardless of this setting.
+    description: "Target hosting platform for API capability gating and backend selection. 'auto' (default) detects from TANGLED_REPO_DID (the Tangled repository owner DID), GITHUB_SERVER_URL, and FORGEJO_API_URL: a set TANGLED_REPO_DID resolves to 'tangled' (checked before the GitHub/Forgejo signals); otherwise non-github.com hosts or FORGEJO_API_URL set resolves to 'forgejo'; otherwise 'github'. Set 'forgejo', 'gitea', 'gitlab', 'github', or 'tangled' explicitly to override auto-detection; explicit 'tangled' requires a non-empty TANGLED_REPO_DID and fails with a descriptive error when it is missing. 'gitea' runs an upstream Gitea instance: Gitea and Forgejo share one REST and webhook protocol, so it selects the same REST backend, the same forgejo-api-url and forgejo-token settings, and the same publication paths, and it only refuses what Gitea lacks — the Forgejo-only authorized_integration auth method fails closed. auto never selects 'gitea', because the server URL cannot tell the two products apart. See docs/gitea.md. 'gitlab' declares a GitLab instance: GitLab is its own wire family — merge-request webhook authentication, the /api/v4 REST surface, refs/merge-requests/<iid>/head acquisition, and publication through GitLab notes, discussions, and commit statuses — configured with GITLAB_API_URL and GITLAB_TOKEN; auto never selects it, because nothing observable distinguishes a self-hosted GitLab from another host. GitLab runs do not execute on this GitHub Actions host: a resolved gitlab run is refused here. GitLab reviews run on the controller daemon, which serves a GitLab instance end to end. See docs/gitlab.md. Tangled support is experimental and runs on the host-neutral runner ('node dist/index.js tangled'), not on this GitHub Actions action. A Tangled run completes end-to-end on the stock adapter on the current record model (#1690): one org.tangled.track.ticket pull request plus its newest immutable org.tangled.review.patch revision, resolved from the repository account on the knot, with the reviewed diff/files derived from the revision's trusted base/head over the Git read surface, then managed-record publication; publication stays fail-closed unless the trustworthy knot current-head read (#1165) proves the pull did not advance. Tangled publishes one managed top-level ATProto review record in the bot account's own repository. It needs the ATPROTO_* configuration that Spindle injects, and it never routes through the GitHub/Forgejo publish APIs. Native review verdicts, inline comments, thread operations, and reviewer requests are not supported, and they degrade without GitHub/Forgejo calls. See docs/tangled.md for the support matrix. On Forgejo, features requiring GitHub GraphQL (review minimization) degrade gracefully with a log line; the REST backend handles core PR operations. Linked-source enrichment always targets github.com regardless of this setting."
     required: false
     default: "auto"
-  forgejo_api_url:
-    description: >-
-      Base URL for the Forgejo instance API backend (for example,
-      https://forgejo.example.com). Optional on Forgejo Actions runners when
-      GITHUB_SERVER_URL is set; set it when running from GitHub Actions or any
-      runner that does not export the Forgejo server URL.
+  forgejo-api-url:
+    description: Base URL for the Forgejo instance API backend (for example, https://forgejo.example.com). Optional on Forgejo Actions runners when GITHUB_SERVER_URL is set; set it when running from GitHub Actions or any runner that does not export the Forgejo server URL.
     required: false
     default: ""
-  forgejo_token:
-    description: >-
-      Optional Forgejo API token. Defaults to github_token when blank. Use this
-      when the token used for GitHub-compatible operations is not also valid for
-      the Forgejo REST API.
+  forgejo-token:
+    description: Optional Forgejo API token in token mode. Defaults to github_token when blank in that mode. Use this when the token used for GitHub-compatible operations is not also valid for the Forgejo REST API. Must be empty in authorized_integration mode.
     required: false
     default: ""
-  forgejo_auth_method:
-    description: >-
-      Forgejo authentication method. 'token' (default) uses a static personal
-      access token via the forgejo_token input. 'authorized_integration' uses
-      Forgejo's authorized integrations flow: the action exchanges the
-      forgejo_authorized_integration_audience for a short-lived JWT via the
-      runner's OIDC token endpoint and authenticates API calls with
-      'Authorization: Bearer {jwt}'. Requires forgejo_authorized_integration_audience
-      and that the workflow sets 'enable-openid-connect: true'.
+  forgejo-auth-method:
+    description: "Forgejo authentication method. 'token' (default) uses a static personal access token via the forgejo_token input. 'authorized_integration' uses Forgejo's authorized integrations flow: the action exchanges the forgejo_authorized_integration_audience for a short-lived JWT via the runner's OIDC token endpoint and authenticates API calls with 'Authorization: Bearer {jwt}'. Requires forgejo_authorized_integration_audience and that the workflow sets 'enable-openid-connect: true'; setting forgejo_token at the same time fails configuration validation."
     required: false
     default: "token"
-  forgejo_authorized_integration_audience:
-    description: >-
-      Audience identifier for the Forgejo Authorized Integration (the 'aud' JWT
-      claim). Not secret — safe to commit to public code. Required when
-      forgejo_auth_method is 'authorized_integration'. Ignored when
-      forgejo_auth_method is 'token'.
+  forgejo-authorized-integration-audience:
+    description: Audience identifier for the Forgejo Authorized Integration (the 'aud' JWT claim). Not secret — safe to commit to public code. Required when forgejo_auth_method is 'authorized_integration'. Ignored when forgejo_auth_method is 'token'.
     required: false
     default: ""
-  skip_if_diff_unchanged:
+  forgejo-skip-permission-preflight:
+    description: 'If true, allow the review to proceed when the Forgejo preflight reports an unrecognized ("unknown") permission — i.e. the server returned 200 but no recognizable permissions field. Distinct from granting write access: this only suppresses the unknown-payload error and logs a warning. Do not enable unless you have verified separately that the token can in fact publish reviews, otherwise the model output will be lost.'
+    required: false
+    default: "false"
+  skip-if-diff-unchanged:
     description: If true, skip the LLM review when the effective PR diff matches the last managed review comment fingerprint
     required: false
     default: "true"
-  force_review:
-    description: >-
-      If true, bypass the diff-unchanged guard and run a full PR review, even
-      when the fingerprint matches the last managed review. Set automatically
-      when the rereview_label is added; callers can also pass it from a
-      workflow_dispatch or repository_dispatch. Default false.
+  force-review:
+    description: If true, bypass the diff-unchanged guard and run a full PR review, even when the fingerprint matches the last managed review. Set automatically when the rereview_label is added; callers can also pass it from a workflow_dispatch or repository_dispatch. Default false.
     required: false
     default: "false"
-  rereview_label:
-    description: >-
-      Label that, when added to a PR, forces a fresh review even if nothing
-      changed — the easy re-review trigger (only users with write/triage can
-      label, so it is self-authorizing). On a `labeled` event the action
-      reviews iff the added label matches this, then removes the label so
-      re-adding re-triggers; any other label add is ignored. To enable, add
-      `labeled` to the workflow's pull_request types. Default "ai-review".
+  rereview-label:
+    description: Label that, when added to a PR, forces a fresh review even if nothing changed — the easy re-review trigger (only users with write/triage can label, so it is self-authorizing). On a `labeled` event the action reviews iff the added label matches this, then removes the label so re-adding re-triggers; any other label add is ignored. To enable, add `labeled` to the workflow's pull_request types. Default "ai-review".
     required: false
     default: "ai-review"
-  comment_marker:
+  rereview-command:
+    description: 'Comment command that forces a fresh full review from a `created` `issue_comment` event on a pull request — the comment re-review trigger. The comment body must be exactly this command (leading/trailing whitespace ignored; v1 takes no arguments — a comment with trailing text never triggers), and the commenter must have triage-or-higher repository permission, verified through the forge API and failing closed on lookup errors: a matching command from an unauthorized or unverifiable commenter skips the run even when `force-review` is set. An empty string disables comment-triggered re-reviews. To enable, consumers add `issue_comment: [created]` to their workflow; fork PRs only get a reply pointing at the `ai-review-fork` label workflow. Default "/ai-review".'
+    required: false
+    default: "/ai-review"
+  comment-marker:
     description: HTML marker for the managed PR comment
     required: false
     default: "<!-- ai-pr-reviewer -->"
-  ci_status_check:
-    description: If true, wait for all CI checks to reach a terminal state before starting the AI review, then fold the per-check outcomes into the review corpus as evidence (so the model cites real test/lint results instead of "not verifiable"). Polls the Checks API for the PR head SHA. Default false — immediate review (original behavior).
+  ci-status-check:
+    description: "If true (default), wait for CI checks to reach a terminal state before starting the AI review, then fold the per-check outcomes into the review corpus as evidence. Polls the Checks API for the PR head SHA; degrades when the token cannot read checks (grant checks: read). Set false for an immediate review."
     required: false
-    default: "false"
-  ci_timeout_sec:
+    default: "true"
+  ci-timeout-sec:
     description: Maximum seconds to wait for CI checks to complete when ci_status_check=true. Default 300.
     required: false
     default: "300"
-  ci_interval_sec:
+  ci-interval-sec:
     description: Seconds between CI status polls when ci_status_check=true. Default 15.
     required: false
     default: "15"
-  ci_skip_on_timeout:
+  ci-skip-on-timeout:
     description: If true, proceed with review after timeout instead of failing. If false, abort the action on timeout. Default true.
     required: false
     default: "true"
-  review_scope:
-    description: >-
-      Controls whether the action reviews the full PR or only changes since the
-      last managed review. auto performs a full review first, then incremental
-      reviews on later PR synchronize events when safe. Accepted values: auto,
-      full, incremental.
-    required: false
-    default: "auto"
-
 outputs:
-
   verdict:
-    description: AI verdict, approve or request_changes
-    value: ${{ steps.review.outputs.verdict || steps.precheck.outputs.verdict }}
-  verdict_source:
-    description: Where the final verdict came from ('model' or 'findings' per verdict_policy, or 'carry_forward' when a carried-forward blocker survived an incremental review or the previous verdict was carried forward on a diff-unchanged skip)
-    value: ${{ steps.review.outputs.verdict_source || steps.precheck.outputs.verdict_source }}
-  required_checks:
+    description: "AI verdict: approve, request_changes, or incomplete. #1994: 'unavailable' is the canonical machine outcome when the run produced no review at all — source authority withheld before any model call, or the model lane failed. It carries no findings, certifies nothing, never becomes a native approve/change-request, and the fail-on-request-changes gate never blocks on it; the run's structured reason (acquisition vs provider outage) rides the final disposition and the review attestation, not this output."
+  verdict-source:
+    description: "Where the final verdict came from ('model' or 'findings' per verdict_policy, 'enforcement' when a fail-closed enforcement layer forced it, 'carry_forward' when an unchanged-diff skip retains the prior verdict, or 'none' for the #1994 canonical unavailable outcome, which no model produced)"
+  required-checks:
     description: Required-check validation status ('complete', 'incomplete', or 'none' when validation did not run)
-    value: ${{ steps.review.outputs.required_checks }}
-  review_route:
-    description: Model route used for this review ('legacy', 'primary', 'smart', or 'escalated')
-    value: ${{ steps.review.outputs.review_route }}
-  escalation_reason:
-    description: Comma-separated escalation trigger names when review_route is 'escalated' (empty otherwise)
-    value: ${{ steps.review.outputs.escalation_reason }}
+  review-result:
+    description: "The metadata marker's review_result state ('clean', 'findings', 'partial', or 'issues'), from the same still-open findings and coverage the marker records. #873/#954: 'partial' means the review has an execution, requirement-traceability, or derived-obligation gap — 'verdict: approve' with 'review-result: partial' is not an approval; gate merges on both, never on verdict alone. Use incomplete-reason to distinguish the execution and requirement-trace gaps; a derived-obligation gap (#1449) is reported by the marker's derived_obligation_state instead."
+  incomplete-reason:
+    description: "Why the review's coverage is incomplete, distinguishing review-execution gaps from requirement-traceability gaps: 'execution' (tool-loop or required-check coverage did not finish), 'requirement_trace' (the review completed, but an in-scope requirement lacks verifiable enforcement/test evidence), 'both', or 'none' when complete. #954. Has no v2 equivalent."
+  review-route:
+    description: Model route used for this review ('primary' or 'legacy'); empty when unset
+  review-triage-decision:
+    description: "Human-review triage answer (#1003) when review-triage ran: 'not_required', 'required', or 'unknown' (fail-closed for a missing or malformed answer). Empty when review-triage is disabled. Advisory only — never affects the verdict, findings, or any tool/access gating."
+  review-triage-reason:
+    description: Reason behind review-triage-decision (#1003), possibly empty when the model gave none; empty when review-triage is disabled. Model-authored text, redacted before publication.
+  review-triage-routing:
+    description: "Deterministic reviewer-routing status (#1005) when review-triage-routing-mode ran: 'not_required', 'no_targets', 'invalid', 'advisory', 'request', or 'fork_blocked'. Empty when review-triage or review-triage-routing-mode is off. The model selects only configured logical target ids; concrete GitHub users/teams come only from trusted base-ref configuration, and an invalid or uncertain state never mutates the forge. This review-step output reports the routing intent; the published review additionally reports the publish-time outcome ('requested' or 'request_failed')."
   findings:
     description: Normalized structured findings as a JSON array (empty array when the model produced none)
-    value: ${{ steps.review.outputs.findings }}
-  review_markdown:
+  review-markdown:
     description: Human-readable markdown review body
-    value: ${{ steps.review.outputs.review_markdown }}
-  analysis_engine:
+  analysis-engine:
     description: Model and endpoint that produced the final result
-    value: ${{ steps.review.outputs.analysis_engine }}
-  should_review:
+  should-review:
     description: Whether the action determined a new LLM review is needed
-    value: ${{ steps.precheck.outputs.should_review }}
-  skip_reason:
+  skip-reason:
     description: Reason the LLM review was skipped
-    value: ${{ steps.precheck.outputs.skip_reason }}
-  diff_fingerprint:
+  diff-fingerprint:
     description: Stable fingerprint of the current pull request patch
-    value: ${{ steps.precheck.outputs.diff_fingerprint }}
-  ci_status_skipped:
+  publish-status:
+    description: "Publication outcome for this run (#1257): 'published' when the review was posted, 'superseded' when a newer push was detected at the publication boundary and the review was withheld (the step still exits successfully), 'failed' when the publication attempt completed with a failure, or empty when publication was not attempted (precheck skipped the run, the follow-up path consumed the event, a plain-issue no-op, or publish-mode does not publish). An uncaught crash before this write leaves the output empty and fails the step itself. The review outputs (verdict, review-result, findings, review-markdown) always describe the review this run produced, whether or not it was published."
+  ci-status-skipped:
     description: Whether CI status check was skipped (true) or completed (false)
-    value: ${{ steps.ci_status.outputs.ci_status_skipped }}
-  ci_status_final:
+  ci-status-final:
     description: Final CI state (success/failure) when ci_status_check completed
-    value: ${{ steps.ci_status.outputs.ci_status_final }}
-  effective_review_scope:
-    description: Effective review scope used (full or incremental)
-    value: ${{ steps.precheck.outputs.effective_review_scope }}
-  previous_head_sha:
-    description: Previous head SHA when effective scope is incremental
-    value: ${{ steps.precheck.outputs.previous_head_sha }}
-  baseline_clean:
-    description: Whether the full-review baseline was clean (for verdict safety)
-    value: ${{ steps.precheck.outputs.baseline_clean }}
-  cache_hit_ratio:
+  cache-hit-ratio:
     description: Prompt-cache hit ratio for this review (0.0-1.0, from the tool harness in native_loop mode; empty when unavailable)
-    value: ${{ steps.review.outputs.cache_hit_ratio }}
-  tool_calls:
+  tool-calls:
     description: JSON array of read-only tools executed by the native tool harness, with tool names and statuses
-    value: ${{ steps.review.outputs.tool_calls }}
-
+  review-bundle:
+    description: "Single-line JSON 'review-bundle/v1' document for this run (#1425): lifecycle state ('complete', 'partial', 'skipped', 'failed', or 'superseded'), exact reviewed head SHA and base SHA, repository and PR number, per-run review ID, configuration/model identity (diff fingerprint, analysis engine, action version), the authoritative disposition (verdict, verdict source, required-check state, review result, incomplete reason, degraded flag), the publication outcome when attempted, the merge-gating ids of the deterministic enforcement pass (unresolved requirement ids and unresolved required-check ids), the merge-gating review-obligation rows that blocked the review (each with its id, source, status, cause and text; a derived row is coverage, never a block), the derived-obligation coverage state ('complete', 'unresolved', or 'unavailable'), the final review attestation (#1576), and normalized findings with stable cross-run finding IDs, severity, category and file/line anchors when a review produced a verdict. Bounded (64 KiB) and secret-redacted by construction; contains no transcripts, raw tool output, or rendered Markdown. Written on every run that reaches an output boundary, including skipped and failed runs; empty only when the process crashed before any output could be written. The findings array, the two id lists, the obligation rows and the derived state are present only for review-producing states, so an absent array means no verdict was produced (distinct from a review with zero findings). Schema doc: docs/review-bundle.md."
+  review-attestation:
+    description: "Single-line JSON trusted-review attestation for this run (#1576): {'conclusion','reason_code','head_sha'} where conclusion is one of 'approved' (a commit-bound native APPROVE review actually submitted for the exact head — a body-only fallback submission that omitted commit_id binds no head and never certifies approval — required checks complete-or-unconfigured, coverage complete, no degraded bypass — the ONLY conclusion merge automation may treat as approval), 'blocked' (final non-degraded request_changes verdict whose native REQUEST_CHANGES review provably landed on the pull request — the same positive proof 'approved' requires; when no native block landed the run attests the cause instead: a failed publication reads 'unavailable' ('native_submission_failed' when the API rejected the submission, 'publication_failed' when no native record exists), and publication never attempted, withheld at the head re-check, or landed only advisory reads 'incomplete' ('not_published', 'superseded_head', 'advisory_only')), 'incomplete' (a review ran but its conclusion certifies nothing on this head: withheld approval, an approval that landed without commit binding, partial coverage, publication never attempted, superseded head, advisory-only publication, or a request_changes verdict whose native block never landed for one of those same causes), 'unavailable' (the review capability itself failed: crash, model-unavailable notice, degraded zero-evidence fallback, no verdict, a failed native submission, or a failed publication that landed no native REQUEST_CHANGES review), or 'skipped' (no review ran; a carried verdict never promotes a skip). reason_code is a closed-vocabulary cause; head_sha is the exact head the conclusion binds (empty when unprovable). Written on every run that reaches an output boundary, including skipped and failed runs. Derived deterministically from existing signals (verdict, review-result, required-checks, incomplete-reason, degraded gate bypass, publication and native submission results) — never from a model call. Malformed or absent must be treated as no attestation, never as approval. Docs: docs/verdicts-and-publishing.md."
 runs:
-  using: composite
-  steps:
-    - name: Validate runtime dependencies
-      shell: bash
-      run: |
-        set -euo pipefail
-        command -v gh >/dev/null
-        command -v jq >/dev/null
-        command -v curl >/dev/null
-        command -v git >/dev/null
-        command -v python3 >/dev/null
-
-    - name: Check whether review is needed
-      id: precheck
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-        PLATFORM: ${{ inputs.platform }}
-        FORGEJO_API_URL: ${{ inputs.forgejo_api_url || (github.server_url != 'https://github.com' && github.server_url) || '' }}
-        FORGEJO_TOKEN: ${{ inputs.forgejo_token || inputs.github_token }}
-        FORGEJO_AUTH_METHOD: ${{ inputs.forgejo_auth_method }}
-        FORGEJO_AUTHORIZED_INTEGRATION_AUDIENCE: ${{ inputs.forgejo_authorized_integration_audience }}
-        REPO: ${{ inputs.repo || github.repository }}
-        PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-        EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
-        COMMENT_MARKER: ${{ inputs.comment_marker }}
-        PUBLISH_MODE: ${{ inputs.publish_mode }}
-        REVIEW_SCOPE: ${{ inputs.review_scope }}
-        SKIP_IF_DIFF_UNCHANGED: ${{ inputs.skip_if_diff_unchanged }}
-        FORCE_REVIEW: ${{ inputs.force_review }}
-        REREVIEW_LABEL: ${{ inputs.rereview_label }}
-        ACTION_REF: ${{ github.action_ref }}
-        AI_MODEL: ${{ inputs.ai_model }}
-        AI_API_FORMAT: ${{ inputs.ai_api_format }}
-        AI_TEMPERATURE: ${{ inputs.ai_temperature }}
-        AI_RESPONSE_FORMAT: ${{ inputs.ai_response_format }}
-        AI_TOKENS_PARAM: ${{ inputs.ai_tokens_param }}
-        AI_FALLBACK_MODEL: ${{ inputs.ai_fallback_model }}
-        REVIEW_ROUTING_MODE: ${{ inputs.review_routing_mode }}
-        AI_PRIMARY_MODEL: ${{ inputs.ai_primary_model }}
-        AI_SMART_MODEL: ${{ inputs.ai_smart_model }}
-        ESCALATE_ON_RISK_FLAGS: ${{ inputs.escalate_on_risk_flags }}
-        ESCALATE_ON_INCOMPLETE_REQUIRED_CHECKS: ${{ inputs.escalate_on_incomplete_required_checks }}
-        ESCALATE_ON_FAST_REQUEST_CHANGES: ${{ inputs.escalate_on_fast_request_changes }}
-        ESCALATE_ON_FAST_LOW_CONFIDENCE: ${{ inputs.escalate_on_fast_low_confidence }}
-        ESCALATE_ON_TOOL_OR_EVIDENCE_BLOCKERS: ${{ inputs.escalate_on_tool_or_evidence_blockers }}
-        ESCALATE_ON_TOOL_PLANNING_FAILURE: ${{ inputs.escalate_on_tool_planning_failure }}
-        ESCALATE_ON_DIRTY_BASELINE: ${{ inputs.escalate_on_dirty_baseline }}
-        ANTHROPIC_VERSION: ${{ inputs.anthropic_version }}
-        SYSTEM_PROMPT: ${{ inputs.system_prompt }}
-        SYSTEM_PROMPT_FILE: ${{ inputs.system_prompt_file }}
-        SYSTEM_PROMPT_MODE: ${{ inputs.system_prompt_mode }}
-        REVIEW_VERBOSITY: ${{ inputs.review_verbosity }}
-        STANDARDS_FILE: ${{ inputs.standards_file }}
-        STANDARDS_FILE_CANDIDATES: ${{ inputs.standards_file_candidates }}
-        CONTEXT_LIMIT_MODE: ${{ inputs.context_limit_mode }}
-        MODEL_CONTEXT_TOKENS: ${{ inputs.model_context_tokens }}
-        LINEAR_API_KEY_CONFIGURED: ${{ inputs.linear_api_key != '' }}
-        LINEAR_ISSUE_PREFIXES: ${{ inputs.linear_issue_prefixes }}
-        LINEAR_ISSUE_TIMEOUT_SEC: ${{ inputs.linear_issue_timeout_sec }}
-        LINEAR_ENABLE_FOR_FORKS: ${{ inputs.linear_enable_for_forks }}
-        EVIDENCE_PROVIDERS_FILE: ${{ inputs.evidence_providers_file }}
-        EVIDENCE_PROVIDER_TIMEOUT_SEC: ${{ inputs.evidence_provider_timeout_sec }}
-        EVIDENCE_PROVIDER_MAX_OUTPUT_BYTES: ${{ inputs.evidence_provider_max_output_bytes }}
-        EVIDENCE_BLOCKER_ENFORCEMENT: ${{ inputs.evidence_blocker_enforcement }}
-        EVIDENCE_ENABLE_FOR_FORKS: ${{ inputs.evidence_enable_for_forks }}
-        TOOL_MODE: ${{ inputs.tool_mode }}
-        TOOL_MCP_SERVERS: ${{ inputs.tool_mcp_servers }}
-        TOOL_MCP_TOKEN: ${{ inputs.tool_mcp_token }}
-        TOOL_MCP_NAME_PREFIXES: ${{ inputs.tool_mcp_name_prefixes }}
-        TOOL_LOOP_WALL_CLOCK_SEC: ${{ inputs.tool_loop_wall_clock_sec }}
-        TOOL_LOOP_SUMMARIZE: ${{ inputs.tool_loop_summarize }}
-        TOOL_LOOP_SUMMARIZE_MAX_TOKENS: ${{ inputs.tool_loop_summarize_max_tokens }}
-        TOOL_MAX_REQUESTS: ${{ inputs.tool_max_requests }}
-        TOOL_MAX_ROUNDS: ${{ inputs.tool_max_rounds }}
-        TOOL_PLANNING_TIMEOUT_SEC: ${{ inputs.tool_planning_timeout_sec }}
-        TOOL_PLANNING_MAX_CONTEXT_BYTES: ${{ inputs.tool_planning_max_context_bytes }}
-        TOOL_PLANNING_MAX_TOKENS: ${{ inputs.tool_planning_max_tokens }}
-        TOOL_MAX_RESPONSE_BYTES: ${{ inputs.tool_max_response_bytes }}
-        TOOL_ALLOWED_GH_API_REPOS: ${{ inputs.tool_allowed_gh_api_repos }}
-        TOOL_REQUEST_TIMEOUT_SEC: ${{ inputs.tool_request_timeout_sec }}
-        SEARCH_URL: ${{ inputs.search_url }}
-        TOOL_MAX_SEARCH_RESULTS: ${{ inputs.tool_max_search_results }}
-        TOOL_FAILURE_ENFORCEMENT: ${{ inputs.tool_failure_enforcement }}
-        TOOL_MIN_SUCCESSFUL_REQUESTS: ${{ inputs.tool_min_successful_requests }}
-        TOOL_ENABLE_FOR_FORKS: ${{ inputs.tool_enable_for_forks }}
-        AI_REQUEST_TIMEOUT_SEC: ${{ inputs.ai_request_timeout_sec }}
-        AI_CONNECT_TIMEOUT_SEC: ${{ inputs.ai_connect_timeout_sec }}
-        AI_FALLBACK_REQUEST_TIMEOUT_SEC: ${{ inputs.ai_fallback_request_timeout_sec }}
-        AI_FALLBACK_CONNECT_TIMEOUT_SEC: ${{ inputs.ai_fallback_connect_timeout_sec }}
-      run: bash "${{ github.action_path }}/scripts/check_review_needed.sh"
-
-    - name: Wait for CI checks to complete
-      id: ci_status
-      if: inputs.ci_status_check == 'true' && steps.precheck.outputs.should_review == 'true'
-      continue-on-error: true
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-        PLATFORM: ${{ steps.precheck.outputs.resolved_platform }}
-        FORGEJO_API_URL: ${{ steps.precheck.outputs.effective_forgejo_api_url }}
-        FORGEJO_TOKEN: ${{ inputs.forgejo_token || inputs.github_token }}
-        FORGEJO_AUTH_METHOD: ${{ inputs.forgejo_auth_method }}
-        FORGEJO_AUTHORIZED_INTEGRATION_AUDIENCE: ${{ inputs.forgejo_authorized_integration_audience }}
-        REPO: ${{ inputs.repo || github.repository }}
-        PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || steps.precheck.outputs.head_sha }}
-        CI_STATUS_CHECK: ${{ inputs.ci_status_check }}
-        CI_TIMEOUT_SEC: ${{ inputs.ci_timeout_sec }}
-        CI_INTERVAL_SEC: ${{ inputs.ci_interval_sec }}
-        CI_SKIP_ON_TIMEOUT: ${{ inputs.ci_skip_on_timeout }}
-        CI_CHECKS_FILE: ${{ runner.temp }}/ci-checks-context.md
-      run: bash "${{ github.action_path }}/scripts/wait_for_ci.sh"
-
-    - name: Run AI review
-      if: steps.precheck.outputs.should_review == 'true'
-      id: review
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-        PLATFORM: ${{ steps.precheck.outputs.resolved_platform }}
-        FORGEJO_API_URL: ${{ steps.precheck.outputs.effective_forgejo_api_url }}
-        FORGEJO_TOKEN: ${{ inputs.forgejo_token || inputs.github_token }}
-        FORGEJO_AUTH_METHOD: ${{ inputs.forgejo_auth_method }}
-        FORGEJO_AUTHORIZED_INTEGRATION_AUDIENCE: ${{ inputs.forgejo_authorized_integration_audience }}
-        REPO: ${{ inputs.repo || github.repository }}
-        PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-        AI_BASE_URL: ${{ inputs.ai_base_url }}
-        AI_API_FORMAT: ${{ inputs.ai_api_format }}
-        AI_MODEL: ${{ inputs.ai_model }}
-        AI_API_KEY: ${{ inputs.ai_api_key }}
-        AI_MAX_TOKENS: ${{ inputs.ai_max_tokens }}
-        AI_TEMPERATURE: ${{ inputs.ai_temperature }}
-        AI_RESPONSE_FORMAT: ${{ inputs.ai_response_format }}
-        AI_TOKENS_PARAM: ${{ inputs.ai_tokens_param }}
-        ANTHROPIC_VERSION: ${{ inputs.anthropic_version }}
-        AI_FALLBACK_BASE_URL: ${{ inputs.ai_fallback_base_url || inputs.ai_base_url }}
-        AI_FALLBACK_API_FORMAT: ${{ inputs.ai_fallback_api_format || inputs.ai_api_format }}
-        AI_FALLBACK_MODEL: ${{ inputs.ai_fallback_model }}
-        AI_FALLBACK_API_KEY: ${{ inputs.ai_fallback_api_key || inputs.ai_api_key }}
-        AI_PRIMARY_RETRIES: ${{ inputs.ai_primary_retries }}
-        AI_PRIMARY_RETRY_DELAY_SEC: ${{ inputs.ai_primary_retry_delay_sec }}
-        ON_MODEL_FAILURE: ${{ inputs.on_model_failure }}
-        VERDICT_POLICY: ${{ inputs.verdict_policy }}
-        VALIDATE_REQUIRED_CHECKS: ${{ inputs.validate_required_checks }}
-        REQUIRED_CHECK_VALIDATION_MODE: ${{ inputs.required_check_validation_mode }}
-        REVIEW_ROUTING_MODE: ${{ inputs.review_routing_mode }}
-        AI_PRIMARY_BASE_URL: ${{ inputs.ai_primary_base_url }}
-        AI_PRIMARY_MODEL: ${{ inputs.ai_primary_model }}
-        AI_PRIMARY_API_FORMAT: ${{ inputs.ai_primary_api_format }}
-        AI_PRIMARY_API_KEY: ${{ inputs.ai_primary_api_key }}
-        AI_SMART_BASE_URL: ${{ inputs.ai_smart_base_url }}
-        AI_SMART_MODEL: ${{ inputs.ai_smart_model }}
-        AI_SMART_API_FORMAT: ${{ inputs.ai_smart_api_format }}
-        AI_SMART_API_KEY: ${{ inputs.ai_smart_api_key }}
-        ESCALATE_ON_RISK_FLAGS: ${{ inputs.escalate_on_risk_flags }}
-        ESCALATE_ON_INCOMPLETE_REQUIRED_CHECKS: ${{ inputs.escalate_on_incomplete_required_checks }}
-        ESCALATE_ON_FAST_REQUEST_CHANGES: ${{ inputs.escalate_on_fast_request_changes }}
-        ESCALATE_ON_FAST_LOW_CONFIDENCE: ${{ inputs.escalate_on_fast_low_confidence }}
-        ESCALATE_ON_TOOL_OR_EVIDENCE_BLOCKERS: ${{ inputs.escalate_on_tool_or_evidence_blockers }}
-        ESCALATE_ON_TOOL_PLANNING_FAILURE: ${{ inputs.escalate_on_tool_planning_failure }}
-        ESCALATE_ON_DIRTY_BASELINE: ${{ inputs.escalate_on_dirty_baseline }}
-        BASELINE_CLEAN: ${{ steps.precheck.outputs.baseline_clean || 'false' }}
-        AI_STREAM: ${{ inputs.ai_stream }}
-        AI_FALLBACK_STREAM: ${{ inputs.ai_fallback_stream }}
-        ALLOWED_SOURCE_HOSTS: ${{ inputs.allowed_source_hosts }}
-        LINEAR_API_KEY: ${{ inputs.linear_api_key }}
-        LINEAR_ISSUE_PREFIXES: ${{ inputs.linear_issue_prefixes }}
-        LINEAR_ISSUE_TIMEOUT_SEC: ${{ inputs.linear_issue_timeout_sec }}
-        LINEAR_ENABLE_FOR_FORKS: ${{ inputs.linear_enable_for_forks }}
-        SYSTEM_PROMPT: ${{ inputs.system_prompt }}
-        SYSTEM_PROMPT_FILE: ${{ inputs.system_prompt_file }}
-        SYSTEM_PROMPT_MODE: ${{ inputs.system_prompt_mode }}
-        REVIEW_VERBOSITY: ${{ inputs.review_verbosity }}
-        STANDARDS_FILE: ${{ inputs.standards_file }}
-        STANDARDS_FILE_CANDIDATES: ${{ inputs.standards_file_candidates }}
-        CONTEXT_LIMIT_MODE: ${{ inputs.context_limit_mode }}
-        MODEL_CONTEXT_TOKENS: ${{ inputs.model_context_tokens }}
-        ENRICHMENT_BUDGET_SEC: ${{ inputs.enrichment_budget_sec }}
-        IMAGE_DIGEST_BUDGET_SEC: ${{ inputs.image_digest_budget_sec }}
-        EVIDENCE_PROVIDERS_FILE: ${{ inputs.evidence_providers_file }}
-        EVIDENCE_PROVIDER_TIMEOUT_SEC: ${{ inputs.evidence_provider_timeout_sec }}
-        EVIDENCE_PROVIDER_MAX_OUTPUT_BYTES: ${{ inputs.evidence_provider_max_output_bytes }}
-        EVIDENCE_PROVIDER_PARALLELISM: ${{ inputs.evidence_provider_parallelism }}
-        EVIDENCE_BLOCKER_ENFORCEMENT: ${{ inputs.evidence_blocker_enforcement }}
-        EVIDENCE_ENABLE_FOR_FORKS: ${{ inputs.evidence_enable_for_forks }}
-        TOOL_MODE: ${{ inputs.tool_mode }}
-        TOOL_MCP_SERVERS: ${{ inputs.tool_mcp_servers }}
-        TOOL_MCP_TOKEN: ${{ inputs.tool_mcp_token }}
-        TOOL_MCP_NAME_PREFIXES: ${{ inputs.tool_mcp_name_prefixes }}
-        TOOL_LOOP_WALL_CLOCK_SEC: ${{ inputs.tool_loop_wall_clock_sec }}
-        TOOL_LOOP_SUMMARIZE: ${{ inputs.tool_loop_summarize }}
-        TOOL_LOOP_SUMMARIZE_MAX_TOKENS: ${{ inputs.tool_loop_summarize_max_tokens }}
-        TOOL_MAX_REQUESTS: ${{ inputs.tool_max_requests }}
-        TOOL_MAX_ROUNDS: ${{ inputs.tool_max_rounds }}
-        TOOL_PLANNING_TIMEOUT_SEC: ${{ inputs.tool_planning_timeout_sec }}
-        TOOL_PLANNING_MAX_CONTEXT_BYTES: ${{ inputs.tool_planning_max_context_bytes }}
-        TOOL_PLANNING_MAX_TOKENS: ${{ inputs.tool_planning_max_tokens }}
-        TOOL_MAX_RESPONSE_BYTES: ${{ inputs.tool_max_response_bytes }}
-        TOOL_ALLOWED_GH_API_REPOS: ${{ inputs.tool_allowed_gh_api_repos }}
-        TOOL_REQUEST_TIMEOUT_SEC: ${{ inputs.tool_request_timeout_sec }}
-        SEARCH_URL: ${{ inputs.search_url }}
-        TOOL_MAX_SEARCH_RESULTS: ${{ inputs.tool_max_search_results }}
-        TOOL_FAILURE_ENFORCEMENT: ${{ inputs.tool_failure_enforcement }}
-        TOOL_MIN_SUCCESSFUL_REQUESTS: ${{ inputs.tool_min_successful_requests }}
-        TOOL_ENABLE_FOR_FORKS: ${{ inputs.tool_enable_for_forks }}
-        AI_REQUEST_TIMEOUT_SEC: ${{ inputs.ai_request_timeout_sec }}
-        AI_CONNECT_TIMEOUT_SEC: ${{ inputs.ai_connect_timeout_sec }}
-        AI_FALLBACK_REQUEST_TIMEOUT_SEC: ${{ inputs.ai_fallback_request_timeout_sec }}
-        AI_FALLBACK_CONNECT_TIMEOUT_SEC: ${{ inputs.ai_fallback_connect_timeout_sec }}
-        CI_STATUS_CHECK: ${{ inputs.ci_status_check }}
-        CI_STATUS_FINAL: ${{ steps.ci_status.outputs.ci_status_final }}
-        CI_STATUS_SKIPPED: ${{ steps.ci_status.outputs.ci_status_skipped }}
-        CI_CHECKS_FILE: ${{ runner.temp }}/ci-checks-context.md
-        REVIEW_SCOPE: ${{ inputs.review_scope }}
-        EFFECTIVE_SCOPE: ${{ steps.precheck.outputs.effective_review_scope || 'full' }}
-        PREVIOUS_HEAD_SHA: ${{ steps.precheck.outputs.previous_head_sha || '' }}
-        IS_FORK_PR: ${{ steps.precheck.outputs.is_fork_pr }}
-        TOOL_EVIDENCE_MEMORY: ${{ inputs.tool_evidence_memory }}
-      run: bash "${{ github.action_path }}/scripts/run_review.sh"
-
-    - name: Publish review
-      # Single dispatcher for all three publish modes. One superset env block
-      # (harmless unused keys per mode) replaces the three near-duplicate
-      # blocks that drifted apart and broke v1.2.10 (#255, #303): a single
-      # block makes a duplicate-key manifest error structurally impossible.
-      # All per-mode inline `${{ }}` expressions are hoisted into env so the
-      # run body is pure bash dispatching on $PUBLISH_MODE.
-      if: steps.precheck.outputs.should_review == 'true' && (inputs.publish_mode == 'review_comment' || inputs.publish_mode == 'review_verdict' || (inputs.publish_mode == 'comment' && inputs.publish_review_comment == 'true'))
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-        PLATFORM: ${{ steps.precheck.outputs.resolved_platform }}
-        FORGEJO_API_URL: ${{ steps.precheck.outputs.effective_forgejo_api_url }}
-        FORGEJO_TOKEN: ${{ inputs.forgejo_token || inputs.github_token }}
-        FORGEJO_AUTH_METHOD: ${{ inputs.forgejo_auth_method }}
-        FORGEJO_AUTHORIZED_INTEGRATION_AUDIENCE: ${{ inputs.forgejo_authorized_integration_audience }}
-        REPO: ${{ inputs.repo || github.repository }}
-        PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha || steps.precheck.outputs.head_sha }}
-        BROAD_FINGERPRINT: ${{ steps.precheck.outputs.diff_fingerprint }}
-        VERDICT: ${{ steps.review.outputs.verdict }}
-        REQUIRED_CHECKS: ${{ steps.review.outputs.required_checks }}
-        REVIEW_ROUTE: ${{ steps.review.outputs.review_route }}
-        ESCALATION_REASON: ${{ steps.review.outputs.escalation_reason }}
-        REVIEW_MARKDOWN: ${{ steps.review.outputs.review_markdown }}
-        FINDINGS: ${{ steps.review.outputs.findings }}
-        EVIDENCE_DIGEST: ${{ steps.review.outputs.evidence_digest }}
-        TOOL_EVIDENCE_MEMORY: ${{ inputs.tool_evidence_memory }}
-        ANALYSIS_ENGINE: ${{ steps.review.outputs.analysis_engine }}
-        CACHE_HIT_RATIO: ${{ steps.review.outputs.cache_hit_ratio }}
-        COMMENT_MARKER: ${{ inputs.comment_marker }}
-        INLINE_FINDINGS: ${{ inputs.inline_findings }}
-        INLINE_FINDINGS_MAX: ${{ inputs.inline_findings_max }}
-        CLEANUP_PREVIOUS_NATIVE_REVIEWS: ${{ inputs.cleanup_previous_native_reviews }}
-        ALLOW_APPROVE: ${{ inputs.allow_approve }}
-        APPROVE_FORKS: ${{ inputs.approve_forks }}
-        PUBLISH_MODE: ${{ inputs.publish_mode }}
-        EFFECTIVE_SCOPE: ${{ steps.precheck.outputs.effective_review_scope || 'full' }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha || steps.precheck.outputs.base_sha }}
-        PREVIOUS_HEAD_SHA: ${{ steps.precheck.outputs.previous_head_sha || '' }}
-        IS_FORK_PR: ${{ steps.precheck.outputs.is_fork_pr }}
-        BASELINE_CLEAN: ${{ steps.precheck.outputs.baseline_clean || 'false' }}
-        GITHUB_ACTION_PATH: ${{ github.action_path }}
-      run: |
-        set -euo pipefail
-        source "${GITHUB_ACTION_PATH}/scripts/publish_helpers.sh"
-
-        # The model can run for minutes. Re-check at the publication boundary
-        # (issue #451) so no comment, blocking review, or approval can land
-        # against a head the model never saw.
-        set +e
-        EXPECTED_HEAD_SHA="$HEAD_SHA" bash "${GITHUB_ACTION_PATH}/scripts/verify_pr_head.sh"
-        VERIFY_RC=$?
-        set -e
-        case "$VERIFY_RC" in
-          0) ;;
-          3)
-            echo "::notice title=AI review not published::A newer push superseded the commit reviewed by this run."
-            exit 0
-            ;;
-          *) exit "$VERIFY_RC" ;;
-        esac
-
-        case "$PUBLISH_MODE" in
-          comment)
-            # Sanitize model output
-            sanitize_review_markdown "review-markdown.raw.md"
-
-            # Validate PR number
-            validate_pr_number "review_comment"
-
-            # Resolve review result
-            REVIEW_RESULT="clean"
-            if [ "$VERDICT" = "request_changes" ]; then
-              REVIEW_RESULT="issues"
-            fi
-
-            # Build metadata marker
-            METADATA_MARKER="$(build_metadata_marker "$BASE_SHA" "$PREVIOUS_HEAD_SHA")"
-
-            if [ "$VERDICT" = "request_changes" ]; then
-              VERDICT_PREFIX="⚠️ **Automated recommendation: REQUEST CHANGES**"
-            else
-              VERDICT_PREFIX="✅ **Automated recommendation: APPROVE**"
-            fi
-            if [ "$EFFECTIVE_SCOPE" = "incremental" ]; then
-              VERDICT_PREFIX="$VERDICT_PREFIX (incremental)"
-            fi
-
-            {
-              emit_review_markers
-              echo "$VERDICT_PREFIX"
-              echo
-              printf '_Analysis engine: %s_\n' "$ANALYSIS_ENGINE"
-              echo
-              cat review-markdown.raw.md
-            } > review-comment.md
-
-            platform_comment_sticky "$REPO" "$PR_NUMBER" review-comment.md
-            ;;
-
-          review_comment)
-            # Sanitize model output
-            sanitize_review_markdown "review-comment-markdown.raw.md"
-
-            # Validate PR number
-            validate_pr_number "mode=review_comment"
-
-            # Resolve cleanup flag and execute cleanup
-            CLEANUP_NATIVE_REVIEWS="$(resolve_cleanup_flag "${CLEANUP_PREVIOUS_NATIVE_REVIEWS:-auto}" "review_comment")"
-            cleanup_native_reviews "$CLEANUP_NATIVE_REVIEWS"
-
-            # Resolve review result
-            REVIEW_RESULT="clean"
-            if [ "$VERDICT" = "request_changes" ]; then
-              REVIEW_RESULT="issues"
-            fi
-
-            # Build metadata marker
-            METADATA_MARKER="$(build_metadata_marker "$BASE_SHA" "")"
-            REVIEW_HEADER="# AI Automated Review"
-            if [ "$EFFECTIVE_SCOPE" = "incremental" ]; then
-              REVIEW_HEADER="# AI Automated Review (incremental)"
-            fi
-
-            # Build the review body with managed marker
-            BODY_FILE="review-comment-body.md"
-            {
-              emit_review_markers
-              echo "$REVIEW_HEADER"
-              echo
-              printf '_Analysis engine: %s_\n' "$ANALYSIS_ENGINE"
-              echo
-              cat review-comment-markdown.raw.md
-            } > "$BODY_FILE"
-
-            if [ "$VERDICT" = "request_changes" ]; then
-              echo "Submitting non-blocking review comment (request_changes) for #$PR_NUMBER"
-            else
-              echo "Submitting non-blocking review comment (approve) for #$PR_NUMBER"
-            fi
-
-            # NOTE: gh pr review --comment creates a COMMENTED review that is NOT visible in the PR UI timeline.
-            # Use gh pr comment instead for visibility, with --edit-last/--create-if-none for sticky behavior.
-            platform_comment_sticky "$REPO" "$PR_NUMBER" "$BODY_FILE"
-
-            # Resolve threads of carried findings this review verified as fixed,
-            # and reply on threads still open (#208, #209). Must precede the
-            # comment build so finding-threads.json suppresses duplicates.
-            resolve_finding_threads
-
-            # Optionally attach line-anchored inline comments from the structured
-            # findings as a separate native COMMENT review. It carries the managed
-            # marker so the next run's cleanup marks it superseded. Best-effort:
-            # the summary comment above is already published.
-            if [ "$(printf '%s' "${INLINE_FINDINGS:-false}" | tr '[:upper:]' '[:lower:]')" = "true" ] && [ -n "${FINDINGS:-}" ]; then
-              printf '%s' "$FINDINGS" > findings.json
-              COMMENTS_JSON="[]"
-              if SUPPRESS_FINDINGS_FILE=finding-threads.json INLINE_FINDINGS_MAX="${INLINE_FINDINGS_MAX:-20}" python3 "${GITHUB_ACTION_PATH}/scripts/build_review_comments.py" findings.json pr.diff review-comments.json; then
-                COMMENTS_JSON="$(cat review-comments.json)"
-              fi
-              if [ -n "$COMMENTS_JSON" ] && [ "$COMMENTS_JSON" != "[]" ]; then
-                {
-                  echo "$COMMENT_MARKER"
-                  echo "_Inline findings from the automated review (summary in the sticky comment)._"
-                } > inline-findings-body.md
-                jq -n --rawfile body inline-findings-body.md --argjson comments "$COMMENTS_JSON" \
-                  '{body: $body, event: "COMMENT", comments: $comments}' > review-request.json
-                if platform_review_create_json "$REPO" "$PR_NUMBER" review-request.json >/dev/null 2>&1; then
-                  echo "Attached $(printf '%s' "$COMMENTS_JSON" | jq 'length') inline finding comment(s)"
-                else
-                  echo "WARN: inline findings review submission failed; summary comment was still published" >&2
-                fi
-              fi
-            fi
-            ;;
-
-          review_verdict)
-            # Sanitize model output
-            sanitize_review_markdown "review-verdict-markdown.raw.md"
-
-            # Validate PR number
-            validate_pr_number "mode=review_verdict"
-
-            # Resolve cleanup flag and execute cleanup
-            CLEANUP_NATIVE_REVIEWS="$(resolve_cleanup_flag "${CLEANUP_PREVIOUS_NATIVE_REVIEWS:-auto}" "review_verdict")"
-            cleanup_native_reviews "$CLEANUP_NATIVE_REVIEWS"
-
-            # Fork-ness is derived once by the precheck (fail-closed) and
-            # forwarded via IS_FORK_PR. Fall back to the PR object the precheck
-            # saved only when that output is missing; derive_is_fork_pr fails
-            # closed (missing/empty head, missing base, or absent file → fork)
-            # rather than re-fetching the PR object.
-            if [ -z "$IS_FORK_PR" ]; then
-              IS_FORK_PR="$(derive_is_fork_pr pr-object.json)"
-            fi
-
-            # Resolve review result
-            REVIEW_RESULT="clean"
-            if [ "$VERDICT" = "request_changes" ]; then
-              REVIEW_RESULT="issues"
-            fi
-
-            # Build metadata marker with verdict safety for incremental
-            METADATA_MARKER="$(build_metadata_marker "$BASE_SHA" "$PREVIOUS_HEAD_SHA")"
-            REVIEW_HEADER="# AI Automated Review"
-            if [ "$EFFECTIVE_SCOPE" = "incremental" ]; then
-              REVIEW_HEADER="# AI Automated Review (incremental)"
-            fi
-
-            # Evaluate approval guardrails with baseline check for incremental
-            ALLOW_APPROVE_BOOL="$(printf '%s' "$ALLOW_APPROVE" | tr '[:upper:]' '[:lower:]')"
-            APPROVE_FORKS_BOOL="$(printf '%s' "$APPROVE_FORKS" | tr '[:upper:]' '[:lower:]')"
-
-            CAN_APPROVE=false
-
-            if [ "$VERDICT" = "approve" ] && [ "$ALLOW_APPROVE_BOOL" = "true" ]; then
-              # For incremental reviews, require a trusted clean full baseline
-              if [ "$EFFECTIVE_SCOPE" = "incremental" ] && [ "$BASELINE_CLEAN" != "true" ]; then
-                echo "Blocking approval: incremental review without trusted clean full baseline" >&2
-                CAN_APPROVE=false
-              else
-                # Check fork gate
-                if [ "$IS_FORK_PR" != "true" ]; then
-                  CAN_APPROVE=true
-                elif [ "$APPROVE_FORKS_BOOL" = "true" ]; then
-                  CAN_APPROVE=true
-                fi
-              fi
-            fi
-
-            # Build the review body with managed marker
-            BODY_FILE="review-verdict-body.md"
-            {
-              emit_review_markers
-              echo "$REVIEW_HEADER"
-              echo
-              if [ "$EFFECTIVE_SCOPE" = "incremental" ]; then
-                echo "_Incremental review: reviewed the changes since the last managed review; unresolved findings from that review are carried forward._"
-              else
-                echo "_Full PR review._"
-              fi
-              echo
-              printf '_Analysis engine: %s_\n' "$ANALYSIS_ENGINE"
-              echo
-              cat review-verdict-markdown.raw.md
-            } > "$BODY_FILE"
-
-            # Resolve threads of carried findings this review verified as fixed,
-            # and reply on threads still open (#208, #209). Must precede the
-            # comment build so finding-threads.json suppresses duplicates.
-            resolve_finding_threads
-
-            # Build line-anchored inline comments from the structured findings
-            # when enabled. Anchors are validated against pr.diff (written by the
-            # review step); non-anchorable findings stay in the body only.
-            COMMENTS_JSON="[]"
-            if [ "$(printf '%s' "${INLINE_FINDINGS:-false}" | tr '[:upper:]' '[:lower:]')" = "true" ] && [ -n "${FINDINGS:-}" ]; then
-              printf '%s' "$FINDINGS" > findings.json
-              if SUPPRESS_FINDINGS_FILE=finding-threads.json INLINE_FINDINGS_MAX="${INLINE_FINDINGS_MAX:-20}" python3 "${GITHUB_ACTION_PATH}/scripts/build_review_comments.py" findings.json pr.diff review-comments.json; then
-                COMMENTS_JSON="$(cat review-comments.json)"
-              fi
-            fi
-
-            # Submit the native review bound to the reviewed commit, attaching
-            # inline comments when present. If the platform rejects the JSON
-            # payload (e.g. an anchor raced a new push), fall back to the plain
-            # seam review so publishing never breaks because of inline findings
-            # or commit binding.
-            submit_native_review() {
-              local event="$1" body_file="$2"
-              case "$event" in
-                APPROVE|REQUEST_CHANGES|COMMENT) ;;
-                *) echo "Unsupported native review event: $event" >&2; return 2 ;;
-              esac
-              local inline_count=0
-              if [ -n "$COMMENTS_JSON" ] && [ "$COMMENTS_JSON" != "[]" ]; then
-                jq -n --rawfile body "$body_file" --arg event "$event" --arg commit_id "$HEAD_SHA" --argjson comments "$COMMENTS_JSON" \
-                  '{body: $body, event: $event, comments: $comments} + (if $commit_id != "" then {commit_id: $commit_id} else {} end)' > review-request.json
-                inline_count="$(printf '%s' "$COMMENTS_JSON" | jq 'length')"
-              else
-                jq -n --rawfile body "$body_file" --arg event "$event" --arg commit_id "$HEAD_SHA" \
-                  '{body: $body, event: $event} + (if $commit_id != "" then {commit_id: $commit_id} else {} end)' > review-request.json
-              fi
-              if platform_review_create_json "$REPO" "$PR_NUMBER" review-request.json >/dev/null 2>&1; then
-                echo "Submitted native review ($event) with $inline_count inline comment(s)"
-                return 0
-              fi
-              echo "WARN: commit-bound review submission failed; falling back to plain review" >&2
-              platform_review_native "$REPO" "$PR_NUMBER" "$event" "$body_file"
-            }
-
-            if [ "$CAN_APPROVE" = true ]; then
-              echo "Submitting native approval for #$PR_NUMBER"
-              if ! submit_native_review APPROVE "$BODY_FILE" 2>&1; then
-                echo "ERROR: Native approval failed for #$PR_NUMBER." >&2
-                echo "This may be caused by the 'Allow GitHub Actions to create and approve pull requests' setting being disabled." >&2
-                echo "Enable this setting at: Repository Settings → Actions → General → Allow GitHub Actions to create and approve pull requests" >&2
-                echo "Or at the organization level: Organization Settings → Actions → Organization permissions → Allow GitHub Actions to create and approve pull requests" >&2
-                exit 1
-              fi
-            else
-              if [ "$VERDICT" = "request_changes" ]; then
-                echo "Submitting blocking findings for #$PR_NUMBER"
-                submit_native_review REQUEST_CHANGES "$BODY_FILE"
-              else
-                # A clean verdict withheld by a guardrail stays advisory: a
-                # blocking REQUEST_CHANGES would invent an issue the model did
-                # not find, especially for forks where approval is intentionally
-                # off. Explain the actual reason and submit a COMMENT review.
-                echo "Withholding native approval for #$PR_NUMBER (allow_approve=${ALLOW_APPROVE_BOOL}, approve_forks=${APPROVE_FORKS_BOOL}, is_fork=${IS_FORK_PR})"
-                if [ "$EFFECTIVE_SCOPE" = "incremental" ] && [ "$BASELINE_CLEAN" != "true" ]; then
-                  {
-                    echo ""
-                    echo "> **Approval withheld**: the previous review of this PR found blocking issues. This clean incremental review is advisory until a full review against a clean baseline confirms the PR as a whole."
-                  } >> "$BODY_FILE"
-                else
-                  {
-                    echo ""
-                    echo "> **Approval blocked by policy**: this clean review is advisory. Native approvals require \`allow_approve: true\` (and \`approve_forks: true\` for cross-repository PRs)."
-                  } >> "$BODY_FILE"
-                fi
-
-                submit_native_review COMMENT "$BODY_FILE"
-              fi
-            fi
-            ;;
-
-          *)
-            echo "Unknown publish_mode: $PUBLISH_MODE" >&2
-            exit 1
-            ;;
-        esac
-
-    - name: Clear re-review label
-      # When a label add triggered this review, remove it so re-adding the
-      # label re-triggers. Best-effort; never fails the run.
-      if: ${{ github.event.action == 'labeled' && github.event.label.name == inputs.rereview_label && steps.precheck.outputs.should_review == 'true' }}
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-        PLATFORM: ${{ steps.precheck.outputs.resolved_platform }}
-        FORGEJO_API_URL: ${{ steps.precheck.outputs.effective_forgejo_api_url }}
-        FORGEJO_TOKEN: ${{ inputs.forgejo_token || inputs.github_token }}
-        FORGEJO_AUTH_METHOD: ${{ inputs.forgejo_auth_method }}
-        FORGEJO_AUTHORIZED_INTEGRATION_AUDIENCE: ${{ inputs.forgejo_authorized_integration_audience }}
-        REPO: ${{ inputs.repo || github.repository }}
-        PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-        LABEL: ${{ inputs.rereview_label }}
-      run: gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/${LABEL}" --silent 2>/dev/null || true
-
-    - name: Fail on request_changes
-      # Gate the merge on the final verdict. Runs after publishing, so the
-      # review comment and inline findings have already landed on the PR.
-      # Reads the same value the `verdict` output reports (post-verdict_policy,
-      # post-evidence-blocker and tool-failure enforcement) from the output
-      # file, so the gate never re-derives the verdict from the raw model
-      # output. A model outage (on_model_failure=notice) writes no
-      # request_changes verdict, so it does not wedge merges.
-      if: ${{ inputs.fail_on_request_changes == 'true' }}
-      shell: bash
-      run: |
-        verdict="$(grep '^verdict=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2-)"
-        if [ "$verdict" = "request_changes" ]; then
-          echo "::error::Final verdict is request_changes; failing the step (fail_on_request_changes=true)."
-          exit 1
-        fi
-        echo "Final verdict is '${verdict:-<none>}'; not blocking (fail_on_request_changes=true)."
+  using: node24
+  main: dist/index.js

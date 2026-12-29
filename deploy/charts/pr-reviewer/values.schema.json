@@ -1,0 +1,329 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "pr-reviewer chart values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["controller", "workerExecutor"],
+  "properties": {
+    "config": { "type": "object", "additionalProperties": false, "description": "Standard mode (#1765): structured forge/model/repository values the chart compiles into the controller's instance config. Content here contradicts controller.instanceConfig/instanceConfigExistingSecret and the advanced controller.forgeAuth/controller.credentials/controller.reconcile.repos ownership.", "properties": { "repos": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*$" }, "description": "Adopted repository set (GitHub owner/name): single source for the adoption allowlist and the reconciliation poll targets. Standard mode generates a GitHub forge, so a nested GitLab group/subgroup/project path needs the raw controller.instanceConfig surface instead." }, "github": { "type": "object", "additionalProperties": false, "properties": { "appId": { "type": "string" }, "installationId": { "type": "string" }, "existingSecret": { "type": "string", "description": "Existing Secret NAME holding the App PEM private key (key secretKey, default private-key.pem)." }, "secretKey": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$", "description": "Key inside the referenced Secret: Kubernetes Secret key charset; the template refuses '..' (reserved for mounted-file symlinks). Default private-key.pem (github) / api-key (model)." }, "secret": { "type": "string", "description": "Inline PEM private key (throwaway environments only); mutually exclusive with existingSecret." }, "endpoint": { "type": "string", "description": "Forge API endpoint; default https://api.github.com (GitHub Enterprise Server: https://git.example.com/api/v3)." } } }, "model": { "type": "object", "additionalProperties": false, "properties": { "endpoint": { "type": "string", "description": "Absolute http(s) model API endpoint (OpenAI- or Anthropic-wire)." }, "model": { "type": "string" }, "apiFormat": { "enum": ["openai", "anthropic"] }, "existingSecret": { "type": "string", "description": "Existing Secret NAME holding the model API key (key secretKey, default api-key)." }, "secretKey": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$", "description": "Key inside the referenced Secret: Kubernetes Secret key charset; the template refuses '..' (reserved for mounted-file symlinks). Default private-key.pem (github) / api-key (model)." }, "secret": { "type": "string", "description": "Inline model API key (throwaway environments only); mutually exclusive with existingSecret." } } }, "concurrency": { "type": ["integer", "null"], "minimum": 1, "maximum": 256, "description": "queue.max-concurrent-reviews for the synthesized instance config; null keeps the product default." } } },
+    "webhook": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "path": { "type": "string", "pattern": "^/[^\\s?#]*$", "description": "Absolute request path forge deliveries POST to (default /hook; Gitea/GitLab set their canonical /webhooks/<forge> path)." }, "existingSecret": { "type": "string" }, "secret": { "type": "string" } } },
+    "dashboard": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "existingSecret": { "type": "string" }, "secret": { "type": "string" } } },
+    "route": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" }, "hostnames": { "type": "array", "items": { "type": "string" } }, "parentRefs": { "type": "array", "items": { "type": "object", "additionalProperties": true } }, "raw": { "type": "object", "additionalProperties": true } } },
+    "monitoring": { "type": "object", "additionalProperties": false, "properties": { "serviceMonitor": { "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } } } } },
+    "common": {
+      "type": "object",
+      "description": "Values Helm merges in from the bjw-s common library dependency; operators configure the library through controller/global, not here."
+    },
+    "controller": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "instanceConfig": { "type": "string" },
+        "instanceConfigExistingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string" }
+          }
+        },
+        "controlPlaneUrl": { "type": "string" },
+        "controlPlaneUrlExistingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "key": { "type": "string" }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "description": "runs and workspace-cache define standard shared storage once; mappings and PVC names derive from these entries.",
+          "additionalProperties": true
+        },
+        "paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "durableStateDir": { "type": "string" },
+            "runsRoot": { "type": "string" },
+            "workspaceCacheRoot": { "type": "string" }
+          }
+        },
+        "webhook": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "secret": { "type": "string" },
+            "existingSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "key": { "type": "string" }
+              }
+            }
+          }
+        },
+        "admin": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "token": { "type": "string" },
+            "dashboard": { "type": "boolean" },
+            "auth": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mode": { "enum": ["token", "oidc"] },
+                "oidc": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "issuer": { "type": "string" },
+                    "clientId": { "type": "string" },
+                    "redirectBase": { "type": "string" },
+                    "allowedSubjects": { "type": "array", "items": { "type": "string" } },
+                    "allowedEmails": { "type": "array", "items": { "type": "string" } },
+                    "allowedGroups": { "type": "array", "items": { "type": "string" } },
+                    "sessionTtlMinutes": { "type": "integer", "minimum": 5, "maximum": 1440 },
+                    "clientSecret": { "type": "string" },
+                    "existingSecret": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": { "name": { "type": "string" }, "key": { "type": "string" } }
+                    }
+                  }
+                }
+              }
+            },
+            "existingSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "key": { "type": "string" }
+              }
+            }
+          }
+        },
+        "checkpoints": { "type": "boolean" },
+        "sourceOffer": { "type": "string", "maxLength": 2048, "description": "AGPL §13 corresponding-source offer URL (#1911): http(s), no credentials, no query/fragment; rendered as PR_REVIEWER_SOURCE_OFFER_URL only when set. A modified deployment points it at its own corresponding source — never at unmodified upstream in place of the deployed version's." },
+        "reconcile": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "intervalMs": { "type": "integer", "minimum": 50 },
+            "repos": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "githubInstallationId": { "type": "string" }
+          }
+        },
+        "forgeAuth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "platform": { "enum": ["github", "forgejo"] },
+            "github": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "appId": { "type": "string" },
+                "appPrivateKey": { "type": "string" },
+                "appPrivateKeyExistingSecret": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": { "type": "string" },
+                    "key": { "type": "string" }
+                  }
+                }
+              }
+            },
+            "forgejo": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "token": { "type": "string" },
+                "existingSecret": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": { "type": "string" },
+                    "key": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "credentials": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "value": { "type": "string" },
+              "existingSecret": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "type": "string" },
+                  "key": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "followUp": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "model": { "type": "string" },
+            "mentions": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "env": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "workerExecutor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "enum": ["disabled", "kubernetes"] },
+        "namespace": { "type": "string" },
+        "maxReviews": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "description": "Concurrent reviews the synthesized standard executor profile admits (#1766); unset keeps the runtime default. Standard config mode with workerExecutor.mode kubernetes only — the render refuses it otherwise." },
+        "serviceAccount": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": { "type": "boolean" },
+            "name": { "type": "string" }
+          }
+        },
+        "rbac": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": { "type": "boolean" }
+          }
+        },
+        "image": {
+          "type": "object",
+          "description": "Authoritative Kubernetes worker image default passed to the controller; the instance profile may override it.",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string", "description": "Worker image repository." },
+            "tag": { "type": "string", "description": "Image tag; empty defaults to Chart.appVersion." },
+            "digest": { "type": "string", "description": "Optional exact-byte pin in sha256:<64 lowercase hex> form." }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "description": "Authoritative Kubernetes worker resource defaults passed to the controller; profile resources override this whole block.",
+          "additionalProperties": false,
+          "required": ["requests", "limits"],
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cpu", "memory"],
+              "properties": {
+                "cpu": { "type": "string", "maxLength": 32, "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|M|G|Ki|Mi|Gi|Ti)?$" },
+                "memory": { "type": "string", "maxLength": 32, "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|M|G|Ki|Mi|Gi|Ti)?$" }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cpu", "memory"],
+              "properties": {
+                "cpu": { "type": "string", "maxLength": 32, "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|M|G|Ki|Mi|Gi|Ti)?$" },
+                "memory": { "type": "string", "maxLength": 32, "pattern": "^[0-9]+(\\.[0-9]+)?(m|k|M|G|Ki|Mi|Gi|Ti)?$" }
+              }
+            }
+          }
+        },
+        "ttlSecondsAfterFinished": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Authoritative worker Job cleanup TTL default; an explicit instance profile value wins." },
+        "podLabels": {
+          "type": "object",
+          "description": "Extra labels stamped on the worker Job, its pod template, and the per-run credential Secret (NetworkPolicy / cluster-tooling opt-in). An instance profile's pod-labels wins whole-value when present. Reserved identity keys and invalid grammar refuse the render; at most 16 entries.",
+          "additionalProperties": { "type": "string", "maxLength": 63 }
+        },
+        "volumeClaims": {
+          "type": "array",
+          "description": "Additional non-standard worker claims only. Standard runs and workspace-cache claims derive from controller.persistence.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "size"],
+            "properties": {
+              "name": { "type": "string" },
+              "size": { "type": "string" },
+              "storageClass": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "additionalIngress": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        },
+        "additionalEgress": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        },
+        "workerAdditionalEgress": {
+          "type": "array",
+          "items": { "type": "object", "additionalProperties": true }
+        }
+      }
+    },
+    "serviceMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "interval": { "type": "string" },
+        "port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+        "path": { "type": "string" },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "global": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

@@ -5,12 +5,113 @@ on:
   push:
     branches: ["main"]
 
+# Superseded pull-request SHAs stop holding runners: only PR runs cancel
+# each other, and pushes to main never cancel (a cancelled main run leaves
+# the tree unvalidated and nothing re-runs it). The aggregate `validate`
+# gate is unaffected by cancellation: it runs with always() and compares
+# every dependency result to the literal `success`, so a cancelled run
+# simply reports no success for its SHA (fail closed).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  # Stable aggregate gate: branch protection requires "CI / validate", and it
+  # keeps failing whenever any parallel validation job fails (the explicit
+  # always()+result check matters — a merely skipped required check can be
+  # treated as satisfied). The leaf jobs below split the former serial
+  # validate job for wall-clock latency; no validation is weakened or skipped.
   validate:
+    needs:
+      - validate-typescript
+      - validate-static
+      - validate-bash
+      - validate-runtime-floor
+      - validate-node22-floor
+    if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Require every validation job to pass
+        # Each dependency is checked by name: a skipped, cancelled, or
+        # missing result can never read as success, so a leaf that silently
+        # fails to run always fails this gate (and with it branch protection).
+        run: |
+          set -euo pipefail
+          fail=0
+          for job_result in \
+            "validate-typescript ${{ needs.validate-typescript.result }}" \
+            "validate-static ${{ needs.validate-static.result }}" \
+            "validate-bash ${{ needs.validate-bash.result }}" \
+            "validate-runtime-floor ${{ needs.validate-runtime-floor.result }}" \
+            "validate-node22-floor ${{ needs.validate-node22-floor.result }}"; do
+            job="${job_result%% *}"
+            result="${job_result#* }"
+            echo "$job: $result"
+            if [[ "$result" != "success" ]]; then
+              echo "::error::$job did not pass (result: $result)"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+  validate-typescript:
+    runs-on: ubuntu-latest
+    # Measured uncontended: 136-159 s (suite 127 s + Postgres init + builds).
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Disposable PostgreSQL for the #736 control-plane conformance battery
+      # (tests-v3/state-postgres.test.ts): its transaction/CAS/race semantics
+      # are only exercised against a real server, so CI provides one instead
+      # of leaving the battery skipped. Installed from the runner's distro
+      # packages rather than a Docker Hub service image: the Hub rate-limits
+      # unauthenticated runner IPs (429), and the battery needs only a real
+      # disposable server. The battery TRUNCATES every cp_ table — this
+      # database is ephemeral to the job and holds nothing.
+      - name: Install disposable PostgreSQL
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql
+          sudo service postgresql start
+          ready=0
+          for _ in $(seq 1 30); do
+            if sudo -u postgres pg_isready --quiet; then ready=1; break; fi
+            sleep 1
+          done
+          if [[ "$ready" != "1" ]]; then
+            echo "::error::PostgreSQL did not become ready within 30s"
+            exit 1
+          fi
+          # The migration conformance test creates two scratch databases.
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -qc "CREATE ROLE pr_reviewer LOGIN CREATEDB NOSUPERUSER PASSWORD 'pr_reviewer'"
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -qc "CREATE DATABASE pr_reviewer_test OWNER pr_reviewer"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Validate v3 TypeScript runtime
+        env:
+          PR_REVIEWER_TEST_PG_DSN: postgres://pr_reviewer:pr_reviewer@localhost:5432/pr_reviewer_test
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+  validate-static:
+    runs-on: ubuntu-latest
+    # Measured uncontended: 50 s.
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -19,16 +120,15 @@ jobs:
           # just the PR merge ref of a shallow checkout.
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # Pinned to 3.14 to match the local dev interpreter — a version skew
-          # between local and CI is how the duplicate-key regression test first
-          # shipped broken (passed on local 3.9, ModuleNotFoundError on CI 3.x).
-          python-version: '3.14'
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
-      - name: Install test dependencies
-        run: pip install -r requirements.txt
+      - name: Install YAML check dependency
+        run: npm ci --no-audit --no-fund --ignore-scripts
 
       - name: Validate action metadata YAML
         run: ruby -e 'require "yaml"; YAML.load_file("action.yml")'
@@ -40,17 +140,31 @@ jobs:
       # time ("'X' is already defined") — but ruby/python YAML loaders silently
       # keep the last value, so the loads above pass on a manifest the runner
       # would reject. This shipped the broken v1.2.10 (duplicate PLATFORM in
-      # three env: blocks, #255). yamllint's key-duplicates rule catches the
-      # whole class at any nesting depth, across the manifest and every workflow.
+      # three env: blocks, #255). The yaml package's uniqueKeys check catches
+      # the whole class at any nesting depth, across the manifest and workflows.
       - name: Lint for duplicate YAML keys
-        run: |
-          yamllint -d "{rules: {key-duplicates: enable}}" \
-            action.yml \
-            .github/workflows/*.yaml \
-            examples/*.yml
+        run: node scripts/check-yaml-keys.mjs action.yml contracts/action-v3.yml .github/workflows/*.yaml .github/workflows/*.yml examples/*.yml
 
+      # Pinned actionlint release binary from GitHub Releases, sha256-verified
+      # against the digest pinned below, instead of the rhysd/actionlint Docker
+      # action: the action builds its container from Docker Hub (golang,
+      # alpine, koalaman/shellcheck-alpine) and the Hub rate-limits
+      # unauthenticated runner IPs (429). shellcheck installs here so
+      # actionlint's workflow shell-snippet checks stay equivalent to the
+      # Docker flavor's bundled copy; the repo-wide shellcheck step below is
+      # unchanged.
       - name: Lint GitHub Actions workflows
-        uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          ver=1.7.12
+          base="https://github.com/rhysd/actionlint/releases/download/v${ver}"
+          curl -fsSLO "${base}/actionlint_${ver}_linux_amd64.tar.gz"
+          curl -fsSLO "${base}/actionlint_${ver}_checksums.txt"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_${ver}_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf "actionlint_${ver}_linux_amd64.tar.gz" actionlint
+          ./actionlint
 
       # Secret scan: this action forwards operator PATs and AI_API_KEYs, so a
       # hardcoded credential in a committed diff is exactly the regression class
@@ -78,42 +192,99 @@ jobs:
           sudo apt-get install -y -qq shellcheck
           find . -name '*.sh' -not -path './.git/*' -print0 | xargs -0 shellcheck
 
-      - name: Check Python scripts
-        run: find scripts pr_reviewer tests -name '*.py' -print0 | xargs -0 python3 -m py_compile
-
-      - name: Verify smoke test helper is executable
-        run: test -x tests/smoke_test.sh
-
-      - name: Run smoke test
-        run: tests/smoke_test.sh
-
       - name: Verify Forgejo E2E smoke harness parses
         run: bash -n tests/forgejo_e2e_smoke.sh
 
-      # Coverage is scoped to pr_reviewer/ and scripts/ — the bash test suites
-      # below cover the shell side, which pytest-cov can't measure.
-      # Threshold: measured baseline was 76% (2026-07-03); gate at 72 to absorb
-      # small fluctuations. Ratchet toward the audit's 80% as coverage grows.
-      - name: Run Python tests (auto-discover all 215)
-        run: |
-          COV_FAIL_UNDER=72
-          pytest tests/ -v --tb=short \
-            --cov=pr_reviewer --cov=scripts \
-            --cov-report=term-missing:skip-covered \
-            --cov-fail-under="$COV_FAIL_UNDER"
+  validate-bash:
+    runs-on: ubuntu-latest
+    # Measured uncontended: 72 s (suites total 61 s); each suite is also
+    # bounded individually by the timeout wrapper below.
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Auto-discover every bash suite so a new (or previously unlisted) suite
-      # cannot silently stay out of CI. The smoke test runs separately above.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Build the Node bundle for the bash suites
+        run: |
+          npm ci --no-audit --no-fund --ignore-scripts
+          npm run build
+
+      # Auto-discover every bash suite so a new (or previously unlisted)
+      # suite cannot silently stay out of CI.
       - name: Run bash test suites (auto-discover)
         run: |
           set -euo pipefail
           failed=0
           for t in tests/test_*.sh; do
             echo "::group::$t"
-            if ! bash "$t"; then
+            # Per-suite bound so one wedged suite fails fast instead of
+            # holding the runner (audit Phase 1; suites measure 61 s total).
+            if ! timeout 120 bash "$t"; then
               echo "::error::$t failed"
               failed=1
             fi
             echo "::endgroup::"
           done
           exit "$failed"
+
+  # Typecheck and the toolchain run on the repo's Node 26 pin, and @types/node
+  # tracks that pin — so the typings alone could green-light an API the
+  # shipped runtime lacks. The action declares runs.using: node24 (the newest
+  # selector the Actions runner supports; there is no node26 runtime yet), so
+  # this job keeps the declared runtime honest: the full suite must also pass
+  # on Node 24.
+  validate-runtime-floor:
+    runs-on: ubuntu-latest
+    # Measured uncontended: 128 s (same suite as validate-typescript, Node 24,
+    # no Postgres).
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Run full suite on the declared action runtime
+        run: |
+          npm ci
+          npm test
+
+  # package.json engines and the README document Node 22 as the supported
+  # floor (Forgejo job images ship Node 22+), but required CI only ran the
+  # suite on Node 26 and 24: a change using an API unavailable on Node 22
+  # could pass the merge gate and fail on a supported install. This job keeps
+  # the documented floor honest — the lockfile-installed suite must pass on
+  # Node 22 (#2016). When the documented floor moves, move this job's
+  # node-version with it.
+  validate-node22-floor:
+    runs-on: ubuntu-latest
+    # Same suite and shape as validate-runtime-floor (Node 24, no Postgres),
+    # measured there uncontended at 128 s.
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Run full suite on the documented Node 22 floor
+        run: |
+          npm ci
+          npm test

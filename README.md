@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🤖 pr-reviewer-action
+# 🤖 Kanmon
 
 **AI pull request reviews with any OpenAI- or Anthropic-compatible model — cloud or self-hosted.**
 
@@ -8,25 +8,26 @@
 
 [![CI](https://github.com/misospace/pr-reviewer-action/actions/workflows/ci.yaml/badge.svg)](https://github.com/misospace/pr-reviewer-action/actions/workflows/ci.yaml)
 [![Latest release](https://img.shields.io/github/v/release/misospace/pr-reviewer-action)](https://github.com/misospace/pr-reviewer-action/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 
-**[Quick start](#-quick-start)** · **[How it works](#%EF%B8%8F-how-it-works)** · **[Inputs](#%EF%B8%8F-inputs)** · **[Recipes](#-usage-recipes)** · **[Troubleshooting](#-local-model-troubleshooting)**
+**[Quick start](#-quick-start)** · **[Documentation](docs/README.md)** · **[Inputs](docs/inputs.md)** · **[Troubleshooting](docs/troubleshooting.md)** · **[Migrating from v2](docs/v3-migration.md)**
 
 </div>
 
 ---
 
-The action gathers PR metadata, diff context, linked issue context from PR-closing references (plus optional Linear issue context discovered from PR titles), linked sources, optional evidence provider output, optional tool harness output, image digest provenance, basic repository impact/history, and an optional standards file such as `CLAUDE.md`. It returns a structured verdict and markdown review body, and it can publish the result as a sticky comment or a native GitHub review.
+> **📢 The product is becoming Kanmon.** The quick start below installs the current v3 release from `misospace/pr-reviewer-action`. The v4.0.0 release continues to use the same path, and no path change is required for v4. A future move to `misospace/kanmon` will require you to update the `uses:` references in your workflows, including SHA pins. GitHub does not redirect Action calls to a renamed repository. No date or replacement SHA is announced. See the [v4 migration guide](docs/v4-migration.md) for the upgrade path.
+
+The action reviews each pull request at one verified head. One model reviewer examines the change through a bounded, read-only tool loop. Deterministic checks ground material findings, apply trusted requirements, and record one final disposition for publication as a native review or sticky comment.
 
 ## ✨ Highlights
 
-- 🏠 **Local-model-first** — works with ollama, llama.cpp, vLLM, LiteLLM, or any OpenAI/Anthropic-compatible endpoint, with a cloud fallback if you want one
-- 🧭 **Deterministic PR classification** — rule-based risk flags and required checklists keep small models focused and honest
-- ⚡ **Fast/smart model routing** — boring PRs go to a cheap model, scary ones escalate to a smarter one automatically
-- 🔍 **Structured findings** — severity-tagged findings, optional line-anchored inline comments, and a severity-gated verdict policy
-- 💸 **Token-saving by design** — unchanged-diff skip, incremental re-reviews, and carry-forward of unresolved findings
-- 🛡️ **Safe by default** — approvals off, fork enrichment off, read-only tool allowlists, secret redaction, link sanitization
-- 🧰 **Extensible** — repo-defined evidence providers, a bounded read-only tool harness, repo-local rules (`AGENTS.md`/`CLAUDE.md`) and prompt overrides
+- 🏠 **Local-model-first**: ollama, llama.cpp, vLLM, LiteLLM, or any OpenAI/Anthropic-compatible endpoint, with an optional fallback model.
+- 🔎 **Gathers its own evidence**: a native tool loop reads files, greps, follows git history and calls GitHub APIs and allowlisted web pages before the verdict.
+- 🧭 **One reviewer, clear authority**: the reviewer judges defects and material uncertainty; deterministic checks ground citations, apply trusted requirements, and enforce objective policy.
+- ⚖️ **One recorded result**: every publication surface uses the same exact-head disposition. A materially relevant unknown stays incomplete; optional missing evidence does not by itself veto a completed review.
+- 💸 **Token-saving**: an unchanged diff skips the model entirely and carries the prior verdict forward.
+- 🛡️ **Safe by default**: standards and prompts read from the base branch, read-only tools, secret redaction, approvals off unless you select `publish-mode: review_verdict`, cross-repository approvals off unless `approve-forks: true`, fork PRs isolated.
 
 ## 🚀 Quick start
 
@@ -40,1111 +41,193 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  checks: read
 
 jobs:
   review:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - uses: misospace/pr-reviewer-action@v2
+      - uses: misospace/pr-reviewer-action@v3
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          ai_base_url: http://llama-server.internal:8080/v1
-          ai_model: qwen3-32b
-          publish_review_comment: "true"
+          ai-base-url: ${{ vars.AI_BASE_URL }}
+          ai-api-key: ${{ secrets.AI_API_KEY }}
+          ai-model: ${{ vars.AI_MODEL }}
 ```
 
-**Requirements:** the repository under review is already checked out; the runner has `gh`, `jq`, `curl`, `git`, and `python3`; the workflow runs on `pull_request` events (or passes explicit `repo` and `pr_number` inputs).
+That is the whole setup: an OpenAI-compatible endpoint (set `ai-api-format: anthropic` for an Anthropic-compatible one), its key, and a model. The defaults are the recommended configuration: the native tool loop gathers evidence from the checkout, CI results are folded in as evidence, and findings post as a non-blocking review anchored to the diff. `github-token` defaults to the job token. The `if:` guard on the job is a cheap early exit, not the authority — the action's precheck skips draft PRs deterministically, so a workflow that forgot it still never reviews a draft.
 
-## 📚 Table of contents
-
-- [How it works](#%EF%B8%8F-how-it-works)
-- [Platform support](#-platform-support)
-- [Review pipeline features](#-review-pipeline-features)
-- [Inputs](#%EF%B8%8F-inputs)
-- [Outputs](#-outputs)
-- [Usage recipes](#-usage-recipes)
-- [Publishing & verdicts](#-publishing--verdicts)
-- [Routing & escalation](#-routing--escalation)
-- [Token-saving with incremental reviews](#-token-saving-with-incremental-reviews)
-- [Local model troubleshooting](#-local-model-troubleshooting)
-- [Notes](#-notes)
-- [Validation](#-validation)
-- [Version pinning and releases](#-version-pinning-and-releases)
-- [Security](#-security)
+**Requirements:** it is a JavaScript action (`runs.using: node24`), so GitHub-hosted runners need nothing installed; the runner provides Node. The repository under review must be checked out (`fetch-depth: 0` gives the history context). `checks: read` lets the review wait for CI; without it the CI evidence is skipped. On Forgejo, use runner 9 or newer with a job image that has Node 22+ and `git`.
 
 ## ⚙️ How it works
 
 ```mermaid
 flowchart LR
     A[Precheck<br/>diff fingerprint] -->|unchanged| Z[Skip review 💤]
-    A -->|changed| B[Wait for CI<br/><i>optional</i>]
-    B --> C[Collect context<br/>diff · issues · sources · evidence · tools]
-    C --> D[Classify PR<br/>rule-based risk flags]
-    D --> E[Route & call model<br/>primary / smart / fallback]
-    E --> F[Validate & enforce<br/>required checks · findings · carry-forward]
-    F --> G[Publish<br/>comment / native review]
+    A -->|changed| B[Collect context<br/>diff · issues · standards · evidence]
+    B --> C[Review loop<br/>read-only evidence gathering<br/><i>CI observation in parallel</i>]
+    C --> D[Boundary<br/>grounded findings · requirement evidence]
+    D --> E[Disposition recorded<br/>bound to reviewed head]
+    E --> F[Publish<br/>native review / comment]
 ```
-
-What it supports:
-
-| | |
-|---|---|
-| ✅ Self-hosted OpenAI-compatible endpoints | ✅ Native Anthropic-compatible `/messages` endpoints |
-| ✅ Cloud OpenAI- or Anthropic-compatible subscriptions | ✅ Optional fallback model/endpoint |
-| ✅ Evidence providers for repo-specific checks | ✅ Read-only tool harness (single-round or iterative planning) |
-| ✅ Managed PR comment publishing | ✅ Automatic skip when the effective PR diff is unchanged |
-| ✅ Linked issue ingestion (`Fixes #123`, `Closes owner/repo#456`) | ✅ Repo-provided rules via `CLAUDE.md`, `AGENTS.md`, or a custom file |
-| ✅ Upstream link sanitizer for published reviews | ✅ Incremental re-reviews with carried-forward findings |
 
 ## 🖥️ Platform support
 
-The action works on **GitHub** and **Forgejo** (1.4.x). Set `platform: auto` (default) to detect automatically from `GITHUB_SERVER_URL` and `FORGEJO_API_URL`, or set explicitly to `forgejo` / `github`.
+The action works on **GitHub** and **Forgejo** (1.4.x). **Tangled** support is experimental. Set `platform: auto` (default) to detect the platform from `TANGLED_REPO_DID` (the Tangled repository owner DID, checked first), `GITHUB_SERVER_URL` and `FORGEJO_API_URL`, or set it explicitly to `github` / `forgejo` / `tangled`. An explicit `tangled` requires `TANGLED_REPO_DID`.
 
-| Feature | GitHub | Forgejo |
-|---|---|---|
-| PR diff, files, metadata | ✅ Full | ✅ Full (REST backend) |
-| Managed sticky comment | ✅ Full | ✅ Full |
-| Native review comments (`review_comment`) | ✅ Full | ⚠️ Degraded — REST-based; no inline line anchors |
-| Native review verdicts (`review_verdict`) | ✅ Full | ⚠️ Degraded — approve/request_changes via REST |
-| Cleanup: dismiss stale reviews | ✅ Full | ✅ Full (REST) |
-| Cleanup: minimizeComment (hide outdated) | ✅ Full | ❌ Skipped (no GraphQL) |
-| Thread resolution (`resolveReviewThread`) | ✅ Full | ❌ Skipped (no GraphQL) |
-| Thread follow-up replies (`in_reply_to`) | ✅ Full | ❌ Skipped — suppression-file dedup only |
-| CI status check polling | ✅ Full | ✅ Commit-status polling (Forgejo REST) |
-| Evidence providers | ✅ Full | ✅ Full |
-| Tool harness | ✅ Full | ✅ Full |
-| Incremental reviews + carry-forward | ✅ Full | ✅ Full |
-| Fast/smart model routing | ✅ Full | ✅ Full |
+| Feature | GitHub | Forgejo | Tangled (experimental) |
+|---|---|---|---|
+| PR diff, files, metadata | ✅ Full | ✅ Full (REST backend) | ✅ Full — ticket + immutable patch revision from the repo account on the knot, and the diff/files derived from the revision's trusted base/head over the Git read surface |
+| Managed sticky comment | ✅ Full | ✅ Full | ✅ Full — one managed AT-Proto review record bound to the ticket, published only after the knot-proven current-head check passes |
+| Native review comments (`review_comment`) | ✅ Full | ⚠️ Degraded — REST-based; no inline line anchors | ❌ Unsupported — Tangled has no inline review object |
+| Native review verdicts (`review_verdict`) | ✅ Full | ⚠️ Degraded — approve/request_changes via REST | ❌ Unsupported — Tangled has no native verdict object |
+| Native blocking reviews (`review_blockers`) | ✅ Full | ⚠️ Degraded — request_changes/comment via REST | ❌ Unsupported — the verdict stays in the review body |
+| Cleanup: dismiss stale reviews | ✅ Full | ✅ Full (REST) | ❌ Unsupported — the managed record is updated in place |
+| Cleanup: minimizeComment (hide outdated) | ✅ Full | ⚠️ Incomplete-replacement path: author-side deletion of superseded non-verdict (COMMENTED/DISMISSED) non-official reviews that carry no inline findings (REST); verdict reviews degrade to dismissal and are never deleted (verdict deletion could reactivate a stale verdict upstream); findings-bearing reviews stay visible (no GraphQL) | ❌ Unsupported — Tangled has no review cleanup surface |
+| CI status check polling | ✅ Full | ✅ Commit-status polling (Forgejo REST; own single-job status auto-discovered by run-jobs API) | ❌ Unsupported — the runner turns the CI gate off |
+| Evidence providers | ✅ Full | ✅ Full | ⚠️ Degraded — the provider commands read the checkout. A provider that calls the GitHub API does not work |
+| Tool loop | ✅ Full | ✅ Full | ⚠️ Degraded — the `gh_api` and `repo_contents` tools fail |
 
-> **Note:** On Forgejo, features requiring GitHub's GraphQL API (thread resolution, review minimization, thread follow-up replies) are skipped with a clear log line. The core review pipeline and all REST-based features work fully.
+Forgejo Authorized Integrations can reuse managed sticky comments with repository and issue permissions; `read:user` is not required. The action matches the integration owner's ID from its Forgejo-generated audience against comment author IDs. If a prior managed comment has no usable author ID and ownership cannot be established, publication fails closed.
 
-## 🧠 Review pipeline features
+### 🧪 Tangled (experimental)
 
-### 🏷️ Deterministic PR classification
+Tangled is not GitHub Actions, so `action.yml` is not the Tangled entry point. A Tangled review runs on the host-neutral runner, `node dist/index.js tangled`, in one plain Node process. The runner pins the platform to `tangled` and refuses a `github` or `forgejo` platform instead of falling back to another forge.
 
-Before invoking the AI model, the action runs a deterministic classification step that analyzes changed file paths, diff content, and linked issue context to produce structured metadata about the PR. This helps smaller/weaker reviewer models stay focused and reduces the chance of being misled by irrelevant context.
+A Tangled run completes end-to-end on the stock adapter on the current record model ([#1690](https://github.com/misospace/pr-reviewer-action/issues/1690)): the run resolves one `org.tangled.track.ticket` pull request plus its newest immutable `org.tangled.review.patch` revision from the repository account on the knot, derives the reviewed diff/files from that revision's trusted base/head over the Git read surface, and publishes the managed review record bound to the ticket. Publication stays fail-closed: the trustworthy current-head read ([#1165](https://github.com/misospace/pr-reviewer-action/issues/1165)) must prove the pull did not advance, because a review that cannot prove that is never published. That read needs `TANGLED_REPO_KNOT` and `TANGLED_REPO_REPO_DID`, so for an open pull that is not a proven draft the runner checks this before the review starts: a missing value stops the run with a diagnostic naming it ([#1692](https://github.com/misospace/pr-reviewer-action/issues/1692), [#1696](https://github.com/misospace/pr-reviewer-action/issues/1696)). The metadata read itself needs the same knot and repository account, so when that gap is what makes the metadata unreadable, the named error still comes first ([#1696](https://github.com/misospace/pr-reviewer-action/issues/1696)). A closed or proven-draft pull does not need that configuration.
 
-The classification is purely rule-based — no model calls are involved. It uses pattern matching on file paths, diff content, and linked issue metadata to determine the PR type and associated risk flags.
+Read [Tangled (experimental)](docs/tangled.md) for the setup, the configuration, the identity model and the full support matrix. The copyable Spindle workflow example is [`examples/tangled-workflow.yml`](examples/tangled-workflow.yml).
 
-**Classification output (injected into the review corpus):**
+**PR reviewability metadata is capability-checked, not version-guessed.** A successfully read PR must explicitly report a boolean `draft` value to be reviewable: `draft: true` skips as `pr-draft`, while a readable payload with a missing or malformed draft bit fails closed as `pr-draft-unknown`. A failed PR metadata lookup on the ordinary shared-admission path is an operational failure and fails the run rather than producing a green skip; the human-triggered re-review command keeps its retriable `comment-pr-lookup-failed` behavior. We intentionally do not claim a Forgejo version floor for the `draft` field: deployments and API compatibility layers vary, and the runtime checks the capability directly. If an instance repeatedly reports `pr-draft-unknown`, its pull-request endpoint must be upgraded or configured to return an explicit boolean `draft`.
 
-| Field | Description |
-|-------|-------------|
-| `pr_kind` | One of: `renovate_digest_only`, `dependency_upgrade`, `app_code`, `k8s_manifest`, `auth_changes`, `public_route_changes`, `file_serving_changes`, `path_handling_changes`, `secret_handling_changes`, `db_or_migration_changes` |
-| `risk_flags` | Detected risk indicators such as `linked_security_issue`, `linked_audit_issue`, `linked_priority_p0`, `linked_priority_p1`, `file_serving_changes`, `path_handling_changes`, `auth_changes`, `secret_handling_changes` |
-| `changed_files_summary` | List of changed file paths (truncated to 50) |
-| `linked_issue_labels` | Labels from linked issues when available |
-| `must_check` | Explicit checklist items derived from the classification (e.g., "review auth flow for regression" for `auth_changes`) |
+> **Note:** On Forgejo, features requiring GitHub's GraphQL API (review minimization) are skipped with a clear log line. CI auto-discovery requires Forgejo v16.0+ (the first release with the run-jobs API) and excludes a pending status only when that API proves this is a single-job run. If the job has an `html_url`, its path must exactly match the status `target_url` path on the runner's origin. Forgejo v16 jobs omit `html_url`; in that case the job's `run_id` must match the queried run, and the status must target a job page for the runner's repository and run number. `FORGEJO_RUN_NUMBER`/`GITHUB_RUN_NUMBER` identify candidate status URLs; `FORGEJO_RUN_ID` (or `GITHUB_RUN_ID` fallback) is used only to query the jobs API. Multi-job, mismatched, and unavailable cases leave statuses visible; older Forgejo instances warn immediately and fall back to bounded waiting, so set `CI_STATUS_CONTEXT` to avoid self-deadlock; a whitespace-only value is treated as unset and enables auto-discovery. Multi-job reviewer workflows also need `CI_STATUS_CONTEXT`. The core review pipeline and all REST-based features work fully.
 
-**Default required checks per risk class** (`must_check` is the union of the checks for the `pr_kind` and every detected risk flag — a PR classified as `app_code` that still trips the `auth_changes` flag gets the auth checklist):
+### 🛑 Terminal provider failures (quota exhausted, retired model)
 
-| Risk class | Required checks |
-|------------|-----------------|
-| `renovate_digest_only` | verify no functional changes beyond lockfile hashes |
-| `dependency_upgrade` | breaking API changes in updated dependencies; run full test suite after upgrade |
-| `k8s_manifest` | validate manifest against target cluster version; resource quota / limit changes |
-| `auth_changes` | review auth flow for regression; session token handling |
-| `public_route_changes` | route access controls; unintended public endpoints |
-| `file_serving_changes` | file path sanitization; directory traversal |
-| `path_handling_changes` | path traversal; edge-case paths (null bytes, symlinks) |
-| `secret_handling_changes` | secrets not logged/exposed; secret rotation impact |
-| `db_or_migration_changes` | migration data-loss risk; test on a copy of production schema |
-| `linked_security_issue` / `linked_audit_issue` / `linked_priority_p0`/`p1` | explicitly address the linked issue / verify thoroughly |
+A provider error body can state a **permanent** condition: the account's quota is spent, billing is hard-limited, or the model is retired/deprecated/removed. No later attempt fixes any of them, so both retry layers consult one shared classifier and stop immediately, letting the run reach the configured fallback (`ai-fallback-model`) in seconds instead of after minutes of silent retries.
 
-These checklists exist to keep weaker local models honest on high-risk PRs: the items are injected into the model's instructions ("address EACH of these"), and the review is then **validated** against them.
+Allowlisted as terminal — nothing else is:
 
-### 📋 Required-check completeness validation
+| Reason | Recognized evidence |
+|---|---|
+| `quota_exhausted` | Structured codes `insufficient_quota`, `quota_exceeded`, `usage_limit_reached`, `billing_hard_limit_reached`, `billing_not_active`, `credit_exhausted`, `plan_exhausted`, `token_plan_usage_limit_reached`; prose such as `insufficient quota`, `insufficient balance`, `insufficient credit`, `you exceeded your current quota`, `billing hard limit has been reached`, `token plan usage limit reached`, `token plan usage limit has been reached`, `upgrade your token plan or purchase credits`, and `please upgrade your plan or buy credits`. The last phrase counts only when the same message also names the token plan or the provider name `minimax`. LiteLLM/MiniMax code `2056` is never decisive on its own — a bare `2056` in any body is just an unrelated number — so the token-plan sentences beside it are what count. |
+| `model_unavailable` | Structured codes `model_not_found`, `model_deprecated`, `model_retired`, `model_unavailable`, `model_removed`, `deprecated_model`, `unknown_model`, `DeploymentNotFound`; prose such as `has been retired`, `has been deprecated`, `is deprecated and will be removed`, `model not found`, `does not exist or you do not have access`, `no access to this model`, `unknown model`. |
 
-After the model returns, the action deterministically checks whether `review_markdown` actually discussed each `must_check` item (shallow keyword matching — it catches reviews that never mentioned a required check, not incorrect discussion). Controlled by `validate_required_checks` (`auto` = validate when must_check is non-empty) and `required_check_validation_mode`:
+Deliberately **not** terminal (these stay retryable): `rate limit`, `too many requests`, `resource_exhausted`, RPM/TPM phrasing, `try again later`, `retry after/later/in`, `model is loading`, `model is busy`, `model is temporarily unavailable`, `server overloaded`, unknown provider bodies, and any phrase whose own text says the condition is temporary.
 
-- `warn` (default): an **Unaddressed required checks** section listing the missing items is appended to the published review, so a human sees exactly what the model skipped. The verdict is not changed.
-- `fail`: additionally forces a `request_changes` verdict.
-- `metadata_only`: records the result without touching the published review — for downstream automation.
+Three deliberate boundaries worth knowing:
 
-The result is exposed as the `required_checks` output (`complete` / `incomplete` / `none`), written to the run's step summary, and recorded in the managed metadata marker for future runs. Low-risk PRs (empty `must_check`) produce no validation noise.
+- **Prose evidence is 4xx-only.** A 5xx body is server-composed text that routinely echoes request content back, so allowing prose to end a 5xx retry budget would let request content decide it. Structured codes still count at any status — a provider has to *construct* `insufficient_quota` to send it.
+- **A generic phrase needs its anchor.** The phrase `please upgrade your plan or buy credits` is ordinary plan-upgrade prose. It counts as terminal only when the same message also names the token plan or the provider name `minimax`. Without the anchor, another provider's plan message must not become permanent MiniMax exhaustion.
+- **A 4xx body that quotes the review corpus and happens to contain an allowlisted phrase is accepted** as the provider's own claim. Rejecting an echo structurally would mean a leading-sentence or delimiter heuristic, which cannot be told apart from a real provider message without risking the false negative this feature exists to prevent. The consequence is bounded: an immediate, truthfully-logged fallback (availability recovery) — never a verdict change, a gate bypass, or a fabricated outcome.
 
-### 🧼 Upstream link sanitizer
+Telling the two apart in the log — a terminal stop is named; a transient retry is just slow:
 
-Before publishing, the action runs `scripts/sanitize_review_markdown.py` on the review markdown to neutralize upstream GitHub references (PR URLs, issue URLs, commit URLs, compare URLs, cross-repo `owner/repo#123` references, and bare `#123` references). This prevents GitHub from auto-linking them into the reviewed repository, which would create notification noise and misleading linkbacks to unrelated projects. Sanitization is documented as P0 hygiene in [issue #132](https://github.com/misospace/pr-reviewer-action/issues/132).
-
-### 🚫 Empty conditional sections
-
-Every conditional review section is tied to a corpus trigger: **Linked Issue Fit** to linked-issue context, **Evidence Provider Findings** to provider output, **Tool Harness Findings** to tool output, **Standards Compliance** to a resolved standards file, and **Unknowns or Needs Verification** to incomplete evidence. When a trigger is unmet the section is omitted entirely rather than emitted with "No findings" filler.
-
-The prompt asks for this, and `scripts/strip_empty_conditional_sections.py` enforces it at publish time for the sections whose triggers are deterministic — reading the same `[ -s <file> ]` signals the corpus builder used, so it can only remove a section the corpus never offered. In practice, a repo with no `AGENTS.md` (or other standards file) no longer gets a Standards Compliance section explaining that no standards were available.
-
-## 🎛️ Inputs
-
-Only three inputs are required: `github_token`, `ai_base_url`, and `ai_model`. Everything else has a sensible default. Inputs are grouped by topic below — expand the sections you need.
-
-<details>
-<summary><b>Core</b> — token, repo, PR targeting</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `github_token` | GitHub token for PR and API access | Yes | - |
-| `repo` | Repository in `owner/name` format | No | current repository |
-| `pr_number` | Pull request number | No | current `pull_request` number |
-
-</details>
-
-<details>
-<summary><b>Primary model</b> — endpoint, format, sampling, structured output</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `ai_base_url` | Base URL of the primary AI API | Yes | - |
-| `ai_api_format` | Primary API request/response format: `openai` or `anthropic` | No | `openai` |
-| `ai_model` | Model name for the primary analysis pass | Yes | - |
-| `ai_api_key` | Optional API key for the primary AI endpoint. OpenAI format sends `Authorization: Bearer`; Anthropic format sends `x-api-key` | No | `""` |
-| `ai_max_tokens` | Maximum completion tokens for primary and fallback final review calls. Required by Anthropic-compatible APIs. **Reasoning models** (those that emit a thinking channel, e.g. Gemma) need this headroom — too low a cap is spent on reasoning, leaving empty content (`finish_reason=length`) so the verdict JSON fails to parse and the review needlessly escalates; raise to `16000`+ for verbose reasoners | No | `8192` |
-| `ai_temperature` | Sampling temperature for the review model. Empty string omits the field (some newer cloud models reject non-default temperature) | No | `0.1` |
-| `ai_response_format` | Structured-output mode for OpenAI-compatible endpoints (incl. LiteLLM): `off`, `json_object`, or `json_schema` (enforces the verdict/review_markdown schema). Ignored for `anthropic`. Improves reliability with smaller local models | No | `off` |
-| `ai_tokens_param` | Token-limit field name for OpenAI-compatible requests: `max_tokens` or `max_completion_tokens` (newer OpenAI reasoning models). Ignored for `anthropic` | No | `max_tokens` |
-| `anthropic_version` | `anthropic-version` header used for Anthropic-compatible requests | No | `2023-06-01` |
-
-</details>
-
-<details>
-<summary><b>Fallback & failure handling</b> — fallback endpoint, retries, failure behavior</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `ai_fallback_base_url` | Optional fallback AI API base URL | No | `""` |
-| `ai_fallback_api_format` | Fallback API request/response format; defaults to `ai_api_format` when blank | No | `""` |
-| `ai_fallback_model` | Optional fallback model name | No | `""` |
-| `ai_fallback_api_key` | Optional API key for the fallback AI endpoint | No | `""` |
-| `ai_primary_retries` | Number of retries for the primary model | No | `8` |
-| `ai_primary_retry_delay_sec` | Delay between retries in seconds | No | `15` |
-| `on_model_failure` | Behavior when primary **and** fallback models fail: `fail` (fail the step) or `notice` (post a visible `request_changes` notice explaining the review could not run — never auto-approves) | No | `fail` |
-
-</details>
-
-<details>
-<summary><b>Verdicts & findings</b> — verdict policy, inline comments, required-check validation</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `verdict_policy` | How the final verdict is decided: `model` (the model's own verdict) or `findings_severity_gated` (one-way escalation: model request_changes is preserved; blocker findings can escalate approve to request_changes; non-blocker findings never weaken a rejection). Enforcement settings still apply afterwards | No | `model` |
-| `fail_on_request_changes` | Fail the action step when the final verdict is `request_changes`, so the review can act as a CI merge gate without a GitHub App. Runs **after** publishing, so the review comment and inline findings still land on the PR. Reads the same final verdict the `verdict` output reports (post-`verdict_policy`, post-evidence-blocker and tool-failure enforcement), not the raw model verdict. `on_model_failure: notice` still passes — a model outage produces no verdict and must not wedge merges; only an actual `request_changes` fails the step | No | `false` |
-| `inline_findings` | Attach diff-anchorable structured findings as native line-anchored review comments in `review_comment`/`review_verdict` modes. Ignored for `comment` mode | No | `false` |
-| `inline_findings_max` | Maximum inline review comments per review when `inline_findings=true` | No | `20` |
-| `validate_required_checks` | Validate the final review against the classifier's `must_check` items: `auto` (when must_check is non-empty), `true`, or `false` | No | `auto` |
-| `required_check_validation_mode` | Action on unaddressed required checks: `warn` (append a section to the review), `fail` (also force `request_changes`), or `metadata_only` | No | `warn` |
-
-</details>
-
-<details>
-<summary><b>Routing & escalation</b> — primary/smart model split and escalation triggers</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `review_routing_mode` | Route reviews between the primary and smart models from the classification: `off` (existing primary/fallback behavior) or `auto` | No | `off` |
-| `ai_primary_model` | Model for the primary route in `auto` mode; defaults to `ai_model` | No | `""` |
-| `ai_primary_base_url` | Base URL for the primary route model; defaults to `ai_base_url` | No | `""` |
-| `ai_primary_api_format` | API format for the primary route model; defaults to `ai_api_format` | No | `""` |
-| `ai_primary_api_key` | API key for the primary route model; defaults to `ai_api_key` | No | `""` |
-| `ai_smart_model` | Opt-in smarter model for high-risk reviews in `auto` mode. No default — when unset, auto-routing stays on the primary model and never escalates. The fallback model is never an escalation target | No | `""` |
-| `ai_smart_base_url` | Base URL for the smart model; defaults to `ai_base_url` | No | `""` |
-| `ai_smart_api_format` | API format for the smart model; defaults to `ai_api_format` | No | `""` |
-| `ai_smart_api_key` | API key for the smart model; defaults to `ai_api_key` | No | `""` |
-| `escalate_on_risk_flags` | Comma-separated `pr_kind`/`risk_flag` names that route to the smart model in `auto` mode. Matched against `route_signals` (linked-issue flags + file-based signals backed by an actual changed filename), so a PR whose diff merely mentions a pattern does not route | No | security/priority/auth/route/file-serving/path/secret/db list |
-| `escalate_on_incomplete_required_checks` | Escalate primary-route reviews with unaddressed required checks to the smart model (`auto` mode). Off by default — routine dependency/Renovate reviews that omit literal checklist phrases should not alone trigger smart escalation | No | `false` |
-| `escalate_on_fast_request_changes` | Escalate primary-route reviews whose verdict is `request_changes` (`auto` mode) | No | `true` |
-| `escalate_on_fast_low_confidence` | Escalate low-confidence primary-route reviews: a stub review (below ~80 chars) or substantive Unknowns content. Notes about unavailable CI, tests, or tool output alone do not trigger escalation; concise confident reviews are not escalated, regardless of diff size (`auto` mode) | No | `true` |
-| `escalate_on_tool_or_evidence_blockers` | Escalate when evidence blockers exist or every executed tool request failed (`auto` mode) | No | `true` |
-| `escalate_on_tool_planning_failure` | Escalate when the tool-harness planning call failed (`auto` mode). Off by default: a planning failure degrades the review to no-tools, it does not signal risk | No | `false` |
-| `escalate_on_dirty_baseline` | Escalate incremental reviews whose baseline review found issues (`auto` mode) | No | `true` |
-
-</details>
-
-<details>
-<summary><b>Publishing</b> — comment vs. native review, approval guardrails, cleanup</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `publish_review_comment` | Publish or update a managed PR comment | No | `false` |
-| `publish_mode` | Publish mode for the review verdict: `comment` (sticky PR comment, default), `review_comment` (non-blocking native PR review comment), `review_verdict` (native approve/request_changes). Requires `pull-requests: write` for review_comment and review_verdict | No | `comment` |
-| `allow_approve` | If true and publish_mode=review_verdict, the model's approve verdict can be submitted as a native approval. Defaults to false — approval is blocked unless explicitly enabled. WARNING: native approvals can affect branch protection rules and automerge pipelines. | No | `false` |
-| `approve_forks` | If true and publish_mode=review_verdict with allow_approve=true, native approvals are also allowed for cross-repository (fork) PRs. Defaults to false — fork PRs are blocked from approval even when allow_approve is set. | No | `false` |
-| `cleanup_previous_native_reviews` | Mark previous managed native PR reviews as outdated/superseded before publishing a new native review. Accepted values: `auto` (default, enables cleanup for review_comment and review_verdict modes), `true`, or `false`. Cleanup only targets reviews created by this action carrying the managed marker. Dismissal of old approval/request-changes reviews is attempted when permissions allow but is secondary to visual cleanup. | No | `auto` |
-| `comment_marker` | HTML marker for the managed PR comment | No | `<!-- ai-pr-reviewer -->` |
-
-</details>
-
-<details>
-<summary><b>Prompt & standards</b> — system prompt overrides and repo-local rules</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `system_prompt` | Optional system prompt override | No | bundled prompt |
-| `system_prompt_file` | File in the reviewed repo to use as the full system prompt | No | `""` |
-| `system_prompt_mode` | How a supplied prompt combines with the bundled default: `replace` (verbatim) or `append` (repo addendum on the conditionally-assembled default — no need to copy/re-sync the default) | No | `replace` |
-| `review_verbosity` | Output length of the bundled default prompt: `normal` or `concise` (~300-word target, blocker/major in prose only, no diff restatement) | No | `normal` |
-| `standards_file` | Explicit standards file path; takes priority over candidates | No | `""` |
-| `standards_file_candidates` | Candidate files checked in order; first found is used | No | `AGENTS.md,agents.md,CLAUDE.md,claude.md,.github/ai-review-rules.md,.github/ai-review-rules.txt` |
-
-</details>
-
-<details>
-<summary><b>Context & enrichment budgets</b> — context window sizing, enrichment time limits</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `context_limit_mode` | Context budget mode: `normal` (140k/70k/220k), `low` (80k/40k/120k), `minimal` (40k/20k/60k) | No | `normal` |
-| `model_context_tokens` | The model's real context window in tokens (e.g. `8192`, `32768`). When set, corpus/diff/file byte budgets are derived from it (reserving `ai_max_tokens` for output) instead of `context_limit_mode`. Recommended for local models. Empty uses `context_limit_mode` | No | `""` |
-| `enrichment_budget_sec` | Maximum seconds to spend on enrichment (linked source fetching, release metadata, ghcr.io lookups). Exceeding the budget stops further enrichment. | No | `60` |
-| `image_digest_budget_sec` | Maximum seconds to spend on image digest provenance lookups (registry tokens, manifests, revision compares). 0 disables the budget. | No | `60` |
-| `allowed_source_hosts` | Comma-separated allowlist for linked URL fetching | No | `github.com,api.github.com,gitlab.com,registry.terraform.io,artifacthub.io` |
-
-</details>
-
-<details>
-<summary><b>Issue/spec context</b> — GitHub/Forgejo and optional Linear issues</summary>
-
-GitHub/Forgejo issues referenced with `Fixes`/`Closes`/`Resolves` in the PR body are fetched automatically. To also recognize Linear identifiers in PR titles, configure an API key and the allowed team prefixes:
-
-```yaml
-with:
-  linear_api_key: ${{ secrets.LINEAR_API_KEY }}
-  linear_issue_prefixes: DST,LAB
+```text
+terminal provider failure: quota_exhausted (litellm_minimax_token_plan) HTTP 429; bypassing same-request retries
+Primary: transport failures exhausted (HTTP 429: …) [terminal quota_exhausted (litellm_minimax_token_plan) HTTP 429; bypassing retries]
+::error::Primary: model endpoint returned a non-retryable HTTP status [terminal=quota_exhausted]; failing over without retrying (…)
+Primary: terminal=quota_exhausted; bypassing retries; trying fallback: <model> @ <base-url> (openai)
 ```
 
-A title such as `LAB-123: add Linear review context` then contributes that Linear issue's title, description, state, native priority, labels, and URL to the linked-issue review corpus. The adapter is deterministic and does not require `tool_mode: native_loop`. Native Linear priorities also feed deterministic model routing: **Urgent** maps to `linked_priority_p0` and **High** maps to `linked_priority_p1`, so `review_routing_mode: auto` can select the smart model without duplicate priority labels. Because review output may quote tracker content, use a least-privilege Linear key and enable this only when publishing that issue context to the PR is acceptable.
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `linear_api_key` | Linear personal API key used to fetch issue/spec context. Keep this in a GitHub Actions secret | No | `""` |
-| `linear_issue_prefixes` | Comma-separated Linear team keys recognized in PR titles, such as `DST,LAB`. Empty disables the adapter | No | `""` |
-| `linear_issue_timeout_sec` | Timeout in seconds for each Linear GraphQL issue lookup | No | `20` |
-| `linear_enable_for_forks` | Allow private Linear issue context to be fetched and published for cross-repository PRs. Disabled by default to prevent disclosure | No | `false` |
-
-</details>
-
-<details>
-<summary><b>Evidence providers</b> — repo-defined check commands</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `evidence_providers_file` | Optional JSON file in the reviewed repo defining evidence provider commands | No | `""` |
-| `evidence_provider_timeout_sec` | Default timeout in seconds for each evidence provider command | No | `30` |
-| `evidence_provider_max_output_bytes` | Max stdout or stderr bytes captured per provider command | No | `20000` |
-| `evidence_provider_parallelism` | Max evidence provider commands run concurrently (set `1` to force serial execution) | No | `4` |
-| `evidence_blocker_enforcement` | Force `request_changes` when any provider reports blocker severity | No | `false` |
-| `evidence_enable_for_forks` | Allow evidence providers on cross-repository PRs | No | `false` |
-
-</details>
-
-<details>
-<summary><b>Tool harness</b> — read-only model-planned evidence gathering</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `tool_mode` | Tool harness mode: `off` or `native_loop` (the `plan_execute_*` planner modes were removed in 2.0) | No | `off` |
-| `tool_max_requests` | Maximum tool requests executed in one harness run (total across the loop) | No | `4` |
-| `tool_max_rounds` | Round budget for `tool_mode=native_loop`: up to twice this (capped at 8) since a round is one model turn | No | `3` |
-| `tool_loop_wall_clock_sec` | Wall-clock ceiling in seconds for the whole `tool_mode=native_loop` exchange. Ignored for other modes | No | `120` |
-| `tool_loop_summarize` | When `true`, `native_loop` folds the oldest tool results into a model-generated evidence digest once the conversation outgrows its context budget, instead of blunt-truncating them (costs one extra model call per compaction). Off = truncation. Ignored for other modes | No | `false` |
-| `tool_loop_summarize_max_tokens` | Maximum completion tokens for each result-summarization call when `tool_loop_summarize` is enabled | No | `512` |
-| `tool_evidence_memory` | Carry the evidence a `native_loop` review gathers across incremental reviews of the same PR: a compact digest of what it read/fetched is stored in the metadata marker and reused by the next incremental review (re-verifying only what the delta touched) instead of re-gathering. On by default; `false` to disable. No effect on full reviews or non-native modes | No | `true` |
-| `tool_planning_timeout_sec` | Timeout in seconds for tool harness planning model call | No | `60` |
-| `tool_planning_max_context_bytes` | Maximum corpus bytes passed to planning | No | `50000` |
-| `tool_planning_max_tokens` | Maximum completion tokens for tool harness planning call | No | `400` |
-| `tool_max_response_bytes` | Maximum bytes captured from each tool response | No | `12000` |
-| `tool_allowed_gh_api_repos` | Comma-separated owner/repo allowlist for `gh_api`; use `*` to allow any repo endpoint still permitted by the tool path allowlist (empty = current repo only) | No | `""` |
-| `tool_request_timeout_sec` | Timeout in seconds for each tool execution request | No | `20` |
-| `search_url` | Search-engine endpoint (e.g. a SearXNG `/search` URL) that enables the read-only `web_search` tool in the native tool loop. When set, the model can search for a page and then `web_fetch` the best result; empty leaves `web_search` un-advertised. The model supplies only the query — the host is fixed by this setting. Subject to the same fork gating as the rest of the tool harness | No | `""` |
-| `tool_max_search_results` | Maximum results returned per `web_search` call | No | `5` |
-| `tool_failure_enforcement` | Force `request_changes` when tool harness planning fails | No | `false` |
-| `tool_min_successful_requests` | Minimum successful tool requests required when `tool_failure_enforcement=true` | No | `0` |
-| `tool_enable_for_forks` | Allow tool harness on cross-repository PRs | No | `false` |
-| `tool_mcp_servers` | Allowlist of read-only MCP servers for `tool_mode: native_loop`, as a newline/comma list of `name=url`. Read-verb tools are advertised as `mcp__<name>__<tool>`; write-verb tools are refused. Empty = off. Fork-gated like the rest of the harness | No | `""` |
-| `tool_mcp_token` | Optional bearer token sent to every configured MCP server | No | `""` |
-| `tool_mcp_name_prefixes` | Comma-separated list of tool name prefixes to strip before the read-only verb check. Used to handle toolhive-style workload prefixes (`prefixFormat: "{workload}_"`) on aggregated MCP servers — e.g. `github-mcp,talos-mcp`. Empty preserves the default-deny boundary | No | `""` |
-
-</details>
-
-<details>
-<summary><b>Timeouts & streaming</b> — request/connect timeouts, streaming toggles</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `ai_request_timeout_sec` | Timeout in seconds for the primary model API request (`curl --max-time`) | No | `300` |
-| `ai_connect_timeout_sec` | Timeout in seconds for the primary model API connection (`curl --connect-timeout`) | No | `30` |
-| `ai_fallback_request_timeout_sec` | Timeout in seconds for the fallback model API request (`curl --max-time`). Defaults to `ai_request_timeout_sec` when blank. | No | `""` |
-| `ai_fallback_connect_timeout_sec` | Timeout in seconds for the fallback model API connection (`curl --connect-timeout`). Defaults to `ai_connect_timeout_sec` when blank. | No | `""` |
-| `ai_stream` | If true, use streaming responses to avoid timeouts behind proxies with short read timeouts (e.g. Cloudflare 100s edge timer) | No | `"true"` |
-| `ai_fallback_stream` | If set, overrides ai_stream for the fallback model; defaults to ai_stream value when blank | No | `""` |
-
-</details>
-
-<details>
-<summary><b>Review scope & CI gating</b> — incremental reviews, diff skip, waiting for CI</summary>
-
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `review_scope` | Controls whether the action reviews the full PR or only changes since the last managed review. Accepted values: `auto` (default, full on first run, incremental on later safe updates), `full` (always full review), `incremental` (delta review, falls back to full if prior metadata unavailable) | No | `auto` |
-| `platform` | Target hosting platform for API capability gating and backend selection. `auto` (default) detects from `GITHUB_SERVER_URL` and `FORGEJO_API_URL`: non-github.com hosts or `FORGEJO_API_URL` set resolves to `forgejo`; otherwise `github`. Set `forgejo` or `github` explicitly to override auto-detection. On Forgejo, features requiring GitHub GraphQL (thread resolution, review minimization) degrade gracefully with a log line; the REST backend handles core PR operations. Linked-source enrichment always targets github.com. | No | `auto` |
-| `forgejo_api_url` | Base URL for the Forgejo REST backend. Optional on Forgejo Actions runners when `github.server_url` is the Forgejo instance; set it when running from another host or when `GITHUB_SERVER_URL` is unavailable. | No | `""` |
-| `forgejo_token` | Optional Forgejo API token. Defaults to `github_token` when blank; set it when the token used for GitHub-compatible operations is not valid for the Forgejo REST API. On Forgejo the token must carry effective repository **write** permission — the precheck verifies this before invoking the model and fails with an actionable error otherwise, so no tokens are spent on a review that could not be published. | No | `""` |
-| `forgejo_auth_method` | Forgejo authentication method. `token` (default) uses a static personal access token via `forgejo_token`. `authorized_integration` uses Forgejo's [authorized integrations](https://forgejo.org/docs/latest/user/api/authorized-integrations/) flow: the action exchanges `forgejo_authorized_integration_audience` for a short-lived JWT via the runner's OIDC token endpoint and authenticates API calls with `Authorization: Bearer {jwt}`. Requires `forgejo_authorized_integration_audience` and that the workflow sets `enable-openid-connect: true`. | No | `token` |
-| `forgejo_authorized_integration_audience` | Audience identifier for the Forgejo Authorized Integration (the `aud` JWT claim). Not secret — safe to commit to public code. Required when `forgejo_auth_method` is `authorized_integration`; ignored when it is `token`. | No | `""` |
-| `skip_if_diff_unchanged` | Skip the LLM review when the current PR patch matches the last managed review fingerprint | No | `true` |
-| `force_review` | Bypass the diff-unchanged guard and run a full PR review even when the fingerprint matches. Every forced review uses full scope to re-establish a clean baseline. Set automatically by the `rereview_label`; also drivable from `workflow_dispatch`/`repository_dispatch` when the consuming workflow explicitly maps its input or payload | No | `false` |
-| `rereview_label` | Label that, when added to a PR, forces a fresh review (add `labeled` to the workflow's `pull_request` types to enable). Self-authorizing — only write/triage can label. The label is removed after, so re-adding re-triggers | No | `ai-review` |
-| `ci_status_check` | Wait for all CI checks to reach a terminal state before starting the AI review. Default false — immediate review. | No | `false` |
-| `ci_timeout_sec` | Maximum seconds to wait for CI checks to complete when ci_status_check=true. | No | `300` |
-| `ci_interval_sec` | Seconds between CI status polls when ci_status_check=true. | No | `15` |
-| `ci_skip_on_timeout` | If true, proceed with review after timeout instead of failing. | No | `true` |
-
-</details>
-
-## 📤 Outputs
-
-| Output | Description |
-|--------|-------------|
-| `verdict` | `approve` or `request_changes` |
-| `verdict_source` | `model`, `findings` (per `verdict_policy`), or `carry_forward` (a carried-forward blocker survived an incremental review) |
-| `required_checks` | Required-check validation status: `complete`, `incomplete`, or `none` (validation did not run) |
-| `review_route` | Model route used: `legacy` (routing off), `primary`, `smart`, or `escalated` |
-| `escalation_reason` | Comma-separated escalation trigger names when `review_route` is `escalated` (empty otherwise) |
-| `findings` | Normalized structured findings as a JSON array (`[]` when the model produced none) |
-| `review_markdown` | Full markdown review body |
-| `analysis_engine` | Model and endpoint that produced the final result, annotated with how it was chosen: `— fast route`, `— routed smart (risk match: …)`, `— escalated (…)`, or `— fallback (primary failed)`. Unannotated when routing is off |
-| `tool_calls` | JSON array of read-only tools executed by the native harness, with tool names and statuses |
-| `should_review` | `true` when a new LLM review was run |
-| `skip_reason` | Skip reason such as `diff-unchanged` |
-| `diff_fingerprint` | Stable fingerprint of the current PR patch |
-| `ci_status_skipped` | `true` if CI status check was skipped, `false` if it completed |
-| `ci_status_final` | Final CI state (`success`/`failure`) when `ci_status_check` completed |
-| `effective_review_scope` | Effective scope used: `full` or `incremental` |
-| `previous_head_sha` | Previous head SHA when scope is `incremental` |
-| `baseline_clean` | Whether the full-review baseline was clean (for verdict safety) |
-
-## 📖 Usage recipes
-
-### ☁️ Cloud model subscription
-
-```yaml
-name: AI PR Review
-
-on:
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
-
-permissions:
-  contents: read
-  pull-requests: write
-
-jobs:
-  review:
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
-
-      - uses: misospace/pr-reviewer-action@v2
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          ai_base_url: https://api.openai.com/v1
-          ai_model: gpt-4.1
-          ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-          standards_file: CLAUDE.md
-          publish_review_comment: "true"
-```
-
-### 🧠 Native Anthropic-compatible endpoint
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.anthropic.com/v1
-    ai_api_format: anthropic
-    ai_model: claude-sonnet-4-5
-    ai_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-    ai_max_tokens: "8192"
-    publish_review_comment: "true"
-```
-
-When `ai_api_format: anthropic` is set, the action posts to `/messages`, sends the `x-api-key` and `anthropic-version` headers, and parses only Anthropic `text` content blocks. Non-text blocks such as `thinking` are ignored so private reasoning is not copied into PR comments.
-
-### 🛟 With a fallback model
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  id: review
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1
-    ai_model: qwen3-32b
-    ai_fallback_base_url: https://api.openai.com/v1
-    ai_fallback_api_format: openai
-    ai_fallback_model: gpt-4.1-mini
-    ai_fallback_api_key: ${{ secrets.OPENAI_API_KEY }}
-```
-
-### 🚦 Waiting for CI checks
-
-Set `ci_status_check: true` to wait for all CI checks to reach a terminal state before starting the AI review. This ensures the review considers the final CI results rather than running against in-progress checks.
-
-The per-check outcomes (name, status, conclusion) are also folded into the review corpus as a **CI Check Results** section, so the model cites real test/lint results instead of reporting them as "not verifiable". The reviewer never runs your test suite itself — that would mean executing untrusted PR code with the bot's token — it consumes the results your CI already produced in its own sandbox.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  id: review
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1
-    ai_model: qwen3-32b
-    ci_status_check: "true"
-    ci_timeout_sec: "300"
-    ci_interval_sec: "15"
-    ci_skip_on_timeout: "true"
-```
-
-When `ci_skip_on_timeout: true` (the default), the action proceeds with the review after `ci_timeout_sec` even if checks are still running. Set it to `false` to fail the action on timeout instead. The `ci_status_skipped` and `ci_status_final` outputs indicate whether the CI wait completed and what the final state was.
-
-### 🔁 Forcing a re-review
-
-By default an unchanged PR is not re-reviewed — the precheck skips when the diff + config fingerprint matches the last managed review (`skip_if_diff_unchanged`). You'll want to re-review anyway when something the fingerprint can't see has changed: a model repointed behind a stable alias, updated standards, or a flaky first pass.
-
-**Add the `ai-review` label to a PR and it re-reviews. That's it.** Enable it with a one-word addition to your existing review workflow:
-
-```yaml
-on:
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, labeled]   # ← add `labeled`
-```
-
-> **If your workflow uses `concurrency` with `cancel-in-progress: true`** (common), give `labeled`
-> events their own group — otherwise an auto-applied label (e.g. Renovate adding labels at PR
-> creation) spawns a `labeled` run that cancels the in-flight `opened` review, and the PR goes
-> unreviewed:
->
-> ```yaml
-> concurrency:
->   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && format('-label-{0}', github.run_id) || '' }}
->   cancel-in-progress: true
-> ```
-
-Nothing else changes. The action detects the label event itself: if the added label is the `rereview_label` (default `ai-review`) it forces a full review and then **removes the label** so adding it again re-triggers; any other label is ignored. There's no second workflow, no command parsing, and no checkout/authorization dance — labels are inherently maintainer-only (only users with write/triage permission can apply them), and the trigger rides `pull_request`, so there's no privileged-checkout exposure.
-
-Rename the trigger label with the `rereview_label` input if `ai-review` collides with an existing label. This repository's own [`ai-pr-review.yaml`](.github/workflows/ai-pr-review.yaml) uses exactly this wiring.
-
-For non-interactive callers, `force_review: "true"` bypasses the unchanged-diff guard and runs a full PR review. A `workflow_dispatch` or `repository_dispatch` event only does this when the consuming workflow explicitly maps its input or payload to the action's `force_review` input.
-
-Every forced review re-establishes a full baseline by reviewing the complete PR diff at full scope. This is necessary for verdict safety: with `publish_mode: review_verdict`, an incremental review can approve only on top of a trusted clean full baseline, so any PR that needs to clear a previous request_changes requires a full review.
-
-### 🧾 With evidence providers
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1
-    ai_model: qwen3-32b
-    evidence_providers_file: .github/pr-review-providers.json
-    evidence_provider_timeout_sec: "30"
-    evidence_provider_max_output_bytes: "20000"
-    evidence_blocker_enforcement: "true"
-```
-
-Example provider config (`.github/pr-review-providers.json`):
-
-```json
-{
-  "providers": [
-    {
-      "id": "version-compat",
-      "command": ["python3", "scripts/check_version_compat.py"],
-      "timeout_sec": 45,
-      "max_output_bytes": 15000
-    }
-  ]
-}
-```
-
-Provider commands can print plain text, or JSON with fields such as `severity` and `findings`. If `evidence_blocker_enforcement` is `true`, any provider output with blocker severity forces a `request_changes` verdict.
-
-#### Evidence provider execution model
-
-Evidence providers execute in the context of the **checked-out pull request code**. The command runs from the repository root with full access to the PR's working tree, environment variables, and installed tools. This means:
-
-- Provider scripts reference files relative to the PR branch being reviewed, not the base branch.
-- Commands have access to all repository files staged or committed in the PR.
-- Environment variables set by the GitHub Actions runner (such as `GITHUB_TOKEN`, `HOME`, etc.) are available to provider commands.
-
-**Argv arrays are strongly recommended over shell strings.** When `command` is an array like `["python3", "scripts/check.py"]`, the action invokes the process directly via `subprocess.run` with no shell interpretation. When `command` is a string, it runs through `bash -lc`, which introduces shell injection risks if any part of the command or environment is influenced by untrusted PR content.
-
-#### Cross-repository (fork) behavior
-
-Evidence providers are **disabled by default on cross-repository pull requests** (`evidence_enable_for_forks=false`). This prevents forked PRs from executing arbitrary scripts defined in the destination repository's config. Set `evidence_enable_for_forks: "true"` only when you trust fork contributors or run reviews in an isolated environment.
-
-### 🛠️ With tool harness planning
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1
-    ai_model: qwen3-32b
-    tool_mode: native_loop
-    tool_max_requests: "4"
-    tool_planning_timeout_sec: "30"
-    tool_planning_max_context_bytes: "50000"
-    tool_planning_max_tokens: "400"
-    tool_max_response_bytes: "12000"
-    tool_allowed_gh_api_repos: "siderolabs/kubelet,siderolabs/talos"
-    tool_request_timeout_sec: "20"
-    tool_failure_enforcement: "true"
-    tool_min_successful_requests: "1"
-```
-
-In `native_loop` mode the reviewing model uses its provider's native tool-calling API (OpenAI `tool_calls` / Anthropic `tool_use`). The tool schemas are sent with the request and the model holds the conversation: it issues a call, sees the result appended as a real tool-result turn, and decides the next call from what came back — so a chain like "read the machineconfig → extract the platform version → fetch that version's published compatibility matrix" is expressed natively, with each hop conditioned on the previous one's content rather than guessed up front. The loop stops when the model replies with no further tool calls, the `tool_max_requests` total budget is spent, the round cap is hit (up to `2 × tool_max_rounds`, capped at 8, since one model turn is one round), or `tool_loop_wall_clock_sec` elapses. When the planning context must clip a large standards file, the action preserves requirement-bearing lines, nearby context, and headings rather than keeping only the file's head. Malformed arguments and duplicate calls are answered with a corrective tool-result the model can react to (duplicates don't cost budget); a transport error mid-loop keeps the evidence already gathered. When the conversation outgrows its context budget the oldest tool results are compacted before the next turn — blunt-truncated by default, or (with `tool_loop_summarize`) folded into a model-generated evidence digest that keeps the salient facts in fewer tokens while the newest results stay verbatim. A model that never emits a tool call **degrades to a corpus-only review** (the verdict is still produced, just without gathered evidence), so `native_loop` is safe to enable on a model whose tool-calling support is uncertain. Loop turns stream by default (`ai_stream`). Supported tools are:
-
-- `gh_api` with a repo-local path like `repos/owner/repo/pulls/123/files`
-- `read_file` for files inside the checked-out repository
-- `web_fetch` for allowlisted hosts from `allowed_source_hosts`
-- `git_grep` for local repository content search
-- `run_command` for a fixed catalog of named read-only commands
-
-`run_command` never executes model-supplied shell text. The planner may only pick a command **name** from the built-in catalog, and the action runs the corresponding fixed argv (no shell involved):
-
-| Command name | Executes |
-| --- | --- |
-| `git_status_short` | `git status --short` |
-| `git_diff_stat` | `git diff --stat HEAD` |
-| `git_diff_name_only` | `git diff --name-only HEAD` |
-
-Any other command name is rejected with an error listing the catalog. Output is secret-masked and truncated to `tool_max_response_bytes` like every other tool result.
-
-By default, tool harness execution is skipped on cross-repository PRs unless `tool_enable_for_forks` is set to `true`.
-
-### 📐 Use repo-local review rules
-
-If the destination repo has a `CLAUDE.md`, `claude.md`, `AGENTS.md`, or `.github/ai-review-rules.md`, the action can use that as review policy context.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.openai.com/v1
-    ai_model: gpt-4.1
-    ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-    standards_file: ""
-```
-
-You can also pin a specific rules file:
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.openai.com/v1
-    ai_model: gpt-4.1
-    ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-    standards_file: .github/review-rules.md
-```
-
-### 🎯 Issue-first review workflows
-
-If PRs are driven by detailed GitHub issues, include closing references such as `Fixes #40` or `Closes owner/repo#12` in the PR body. The action will fetch those issue bodies and include them in the review corpus so the model can compare the implementation against issue guidance and acceptance criteria.
-
-### ✍️ Use a repo-local prompt file
-
-If a repo wants more than policy context and needs to fully control the reviewer behavior, it can provide a prompt file:
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.openai.com/v1
-    ai_model: gpt-4.1
-    ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-    system_prompt_file: .github/pr-review-prompt.md
-```
-
-### 🪶 Shorter reviews with `review_verbosity`
-
-The bundled default prompt is written for thoroughness: it asks for a recommendation, change-by-change findings, sources, and a Standards Compliance section on every review. On a repo of small, low-risk PRs that reads as padding, and reviewers start skimming past it.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.openai.com/v1
-    ai_model: gpt-4.1
-    ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-    review_verbosity: concise
-```
-
-`concise` appends a brevity fragment to the assembled default: a ~300-word target, prose limited to blocker/major issues with minor and info left to the `findings` array, no restating the diff back to its author, one sentence per point, and Standards Compliance omitted unless a documented convention is actually violated.
-
-Two things are explicitly exempt, because brevity must not hide a gap:
-
-- **`must_check` coverage** — every required check still gets an explicit mention (one clause is enough). Dropping them would make the deterministic completeness validation report a false `complete`, or force an escalation.
-- **The Unknowns or Needs Verification section** — still emitted whenever evidence is incomplete. `escalate_on_fast_low_confidence` reads it, so suppressing it would silently downgrade an under-reviewed PR to a confident-looking approval.
-
-Nothing changes at `normal`: the assembled prompt is byte-identical to a run without the input, and the default contributes nothing to the config fingerprint, so upgrading does not trigger a re-review. Switching to `concise` does change the fingerprint, so the next run re-reviews under the new prompt.
-
-For repo-specific wording on top of this, combine it with `system_prompt_mode: append`. A `replace`-mode `system_prompt` (or a `system_prompt_file`) is used verbatim and ignores the dial entirely.
-
-## 📣 Publishing & verdicts
-
-### 📮 Publish modes
-
-The action supports three publish modes via the `publish_mode` input:
-
-| Mode | Behavior | Branch protection impact |
-|------|----------|------------------------|
-| 💬 `comment` | Posts a sticky PR comment with `<!-- ai-pr-reviewer -->` markers. The default mode. | 🟢 None — comments are advisory only |
-| 📝 `review_comment` | Submits a non-blocking native PR review comment via `gh pr review --comment`. | 🟢 None — review comments don't affect status checks |
-| ⚖️ `review_verdict` | Submits a native PR review verdict (`approve` or `request_changes`) via `gh pr review`. Affects branch protection and status checks. | 🔴 Yes — counts as a real review |
-
-### 🔑 Permissions per publish mode
-
-Each publish mode requires different GitHub token permissions in your workflow:
-
-| Publish mode | Required permissions | Notes |
-|---|---|---|
-| `comment` | `contents: read`, `pull-requests: write` | The action posts a managed comment using the existing sticky-comment behavior. `pull-requests: write` is needed for the token to create/edit PR comments. |
-| `review_comment` | `contents: read`, `pull-requests: write` | Submits non-blocking native review comments via `gh pr review --comment`. The token must have `pull-requests: write`. |
-| `review_verdict` | `contents: read`, `pull-requests: write` | Submits native approve or request-changes verdicts. Requires `pull-requests: write` and may additionally require the **Allow GitHub Actions to create and approve pull requests** setting (see below). |
-
-All modes require `contents: read` for the action to access repository files during review.
-
-### ✅ Native PR review verdicts
-
-When `publish_mode=review_verdict` is set, the action submits a native GitHub PR review (`approve` or `request_changes`) instead of posting a comment. This integrates with branch protection rules and status checks.
-
-**Approval guardrails:**
-
-- `allow_approve` defaults to `false`. The model's approve verdict will be blocked unless this input is explicitly set to `true`.
-- `approve_forks` defaults to `false`. Even when `allow_approve=true`, native approvals are blocked for cross-repository (fork) PRs unless this is also set to `true`.
-- If evidence provider enforcement or tool harness failure enforcement modified the verdict to `request_changes`, approval is automatically blocked.
-- The review body must be non-empty for an approval to be submitted.
-
-> [!WARNING]
-> Native approvals can affect branch protection rules and automerge pipelines. Enable `allow_approve` only when you understand the implications for your repository's merge policy.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.openai.com/v1
-    ai_model: gpt-4.1
-    ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-    publish_mode: review_verdict
-    allow_approve: "true"
-```
-
-#### Example: full workflow with `publish_mode=review_verdict`
-
-```yaml
-name: AI PR Review (native verdicts)
-
-on:
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
-
-permissions:
-  contents: read
-  pull-requests: write
-
-jobs:
-  review:
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
-
-      - uses: misospace/pr-reviewer-action@v2
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          ai_base_url: https://api.openai.com/v1
-          ai_model: gpt-4.1
-          ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-          publish_review_comment: "true"
-          publish_mode: review_verdict
-          allow_approve: "true"
-```
-
-> [!NOTE]
-> This workflow requires the **Allow GitHub Actions to create and approve pull requests** setting to be enabled for your repository or organization. Without it, native approvals will fail with a 403 error even though `pull-requests: write` is granted.
-
-This configuration allows the AI to submit native approvals when its verdict is `approve`. Fork PRs are still blocked from approval unless `approve_forks` is also set to `"true"`.
-
-#### Why approvals may fail even with `pull-requests: write`
-
-Even when your workflow grants `pull-requests: write`, native PR review verdicts (approve/request-changes) may fail silently or error out because of **GitHub Actions repository settings**:
-
-1. **Allow GitHub Actions to create and approve pull requests** — This organization or repository setting must be enabled for Actions to submit native approvals. Without it, the `gh pr review --approve` command will fail with a 403 error from the GitHub API. You can find this setting under:
-   - **Repository**: Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests"
-   - **Organization**: Settings → Actions → Organization permissions → "Allow GitHub Actions to create and approve pull requests"
-
-2. **Branch protection rules** — If branch protection requires a review from a specific user or team, the AI's approval may not satisfy that requirement even when it submits successfully.
-
-3. **Fork PRs without `approve_forks: true`** — Approvals from fork PRs are blocked by default unless `approve_forks` is explicitly set to `"true"`.
-
-When a clean verdict is withheld by policy (`allow_approve: false`, a fork PR without `approve_forks`, or an incremental review without a clean baseline), the action submits a non-blocking `COMMENT` review with an explanation — it never converts a clean verdict into a blocking `request_changes`. A real model `request_changes` verdict remains a native blocking review. A genuine approval failure (the 403 from a disabled "Allow GitHub Actions to create and approve pull requests" setting) still fails the step loudly so the misconfiguration is visible.
-
-### 💬 Non-blocking review comments
-
-When `publish_mode=review_comment` is set, the action submits a non-blocking native PR review comment via `gh pr review --comment`. This gives you a GitHub-native review entry in the PR's conversation thread without affecting branch protection or status checks.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: https://api.openai.com/v1
-    ai_model: gpt-4.1
-    ai_api_key: ${{ secrets.OPENAI_API_KEY }}
-    publish_mode: review_comment
-```
-
-### 🧹 Native review cleanup
-
-When `publish_mode` is set to `review_comment` or `review_verdict`, the action creates a new submitted native PR review on every run. Without cleanup, old AI reviews pile up in the PR timeline and make the conversation noisy.
-
-By default, the action automatically cleans up previous managed native reviews for `review_comment` and `review_verdict` modes. The `cleanup_previous_native_reviews` input controls this behavior:
-
-- `auto` (default): enables cleanup for `review_comment` and `review_verdict` modes, disabled for `comment` mode (which already edits one sticky comment in place).
-- `true`: always enable cleanup regardless of publish mode.
-- `false`: disable cleanup entirely.
-
-The cleanup process:
-
-1. Identifies previous managed AI reviews from the current authenticated actor that carry the `<!-- ai-pr-reviewer -->` marker.
-2. Dismisses old approval or request-changes verdict reviews when permissions allow, so stale verdicts stop counting toward branch protection.
-3. Updates the body of old managed reviews to a compact "Outdated: superseded by a newer automated review." stub.
-
-Old reviews may still exist in the PR timeline, but they are visually minimized and explicitly marked as outdated. Human reviews and unmarked bot reviews are never modified.
-
-Cleanup and dismissal failures produce warnings but do not prevent posting the new review. If you need to grant additional permissions for dismissal:
-
-```yaml
-permissions:
-  contents: read
-  pull-requests: write
-```
-
-The `pull-requests: write` permission is required for both posting reviews and dismissing them. On protected branches or stricter repositories, GitHub may require repository admin permissions or explicit review-dismissal settings to be enabled for the app/token.
-
-### 🧩 Structured findings and verdict policy
-
-The model may return an optional `findings` array alongside the verdict — concrete, located issues:
-
-```json
-{
-  "verdict": "request_changes",
-  "review_markdown": "...",
-  "findings": [
-    {"severity": "blocker", "category": "security", "file": "app/serve.py", "line": 42,
-     "message": "Resolved path is not checked against the data root before opening."}
-  ]
-}
-```
-
-Findings are normalized (severities mapped to `blocker`/`major`/`minor`/`info`, malformed entries dropped) and exposed as the `findings` output. **Absence is fine** — weaker local models that only produce `verdict`/`review_markdown` keep exactly the previous behavior.
-
-With `verdict_policy: findings_severity_gated`, the policy applies one-way escalation: a model `request_changes` verdict is preserved, and `approve` is escalated to `request_changes` when any blocker-severity finding exists. Non-blocker findings never weaken a model rejection. When no findings were produced, the model's verdict stands (the `verdict_source` output tells you which path applied). Enforcement settings (`evidence_blocker_enforcement`, tool-failure enforcement) still run afterwards and can force `request_changes`.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1
-    ai_model: qwen3-32b
-    ai_response_format: json_schema   # schema includes the findings array
-    verdict_policy: findings_severity_gated
-```
-
-### 📍 Inline review comments from findings
-
-With `inline_findings: "true"` and a native publish mode, findings that carry a `file` + `line` anchoring to the PR diff are attached as **line-anchored review comments**:
-
-- `publish_mode: review_verdict` — the approve/request_changes review itself carries the inline comments (`comments[]` on the reviews API). If GitHub rejects the payload (e.g. an anchor raced a new push), the action falls back to the plain review, so publishing never fails because of inline findings.
-- `publish_mode: review_comment` — the sticky summary comment is published as usual, plus a separate native `COMMENT` review carrying the inline comments. That review includes the managed marker, so the next run's cleanup marks it superseded.
-- `publish_mode: comment` — ignored.
-
-Anchors are validated against the diff before submission (GitHub only accepts comments on lines present in the diff); findings without a valid anchor stay in the review body. Comment bodies are secret-masked and @-mention-neutralized like all published output, and capped by `inline_findings_max` (default 20).
-
-**Thread lifecycle on re-review.** Each inline comment carries a hidden content fingerprint of its finding. On a later incremental review, the action matches existing review threads by that fingerprint and keeps them alive instead of stacking duplicates:
-
-- A carried finding the model answered with `resolution: resolved` (the same fail-closed rule that drives the verdict) gets its thread **resolved** via the GraphQL `resolveReviewThread` mutation.
-- A carried finding that survives (`still_open`, `not_verifiable_from_delta`, or unanswered) gets a short **reply on its existing thread** ("Still open after this push…") instead of a fresh duplicate anchored comment. Replies are stamped with the head SHA, so a re-run on the same push never posts the same follow-up twice, and are capped by `inline_findings_max`.
-- A still-open carried finding whose thread no longer exists falls back to a fresh anchored comment as before.
-
-Best-effort throughout: API failures (e.g. read-only tokens on fork PRs) warn and never fail the publish.
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1
-    ai_model: qwen3-32b
-    publish_mode: review_verdict
-    verdict_policy: findings_severity_gated
-    inline_findings: "true"
-```
-
-## 🧭 Routing & escalation
-
-### ⚡ Fast/smart model routing
-
-With `review_routing_mode: auto`, the deterministic classification decides which model reviews the PR — boring PRs go to a fast/local model, scary ones go straight to a smarter model:
-
-```yaml
-- uses: misospace/pr-reviewer-action@v2
-  with:
-    github_token: ${{ secrets.GITHUB_TOKEN }}
-    ai_base_url: http://llama-server.internal:8080/v1   # fast (default = primary)
-    ai_model: qwen3-32b
-    ai_smart_base_url: https://api.anthropic.com/v1
-    ai_smart_api_format: anthropic
-    ai_smart_model: claude-sonnet-4-6
-    ai_smart_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-    review_routing_mode: auto
-```
-
-Routing rules:
-
-- A PR whose `route_signals` match `escalate_on_risk_flags` routes to the **smart** model; everything else routes to the **fast** model. `route_signals` are the PR's `pr_kind` plus its `risk_flags`, **excluding content-only pattern matches** — a flag or kind that fired only because the diff text mentioned a pattern (e.g. `os.path`, `token`) does not route unless an actual changed *filename* (or a linked issue) backs it. This keeps benign PRs on the fast model.
-- The fast config defaults to the primary `ai_*` inputs; the smart config's endpoint/format/key default to those same primary inputs, but the smart **model** is opt-in via `ai_smart_model` and is never the fallback model. If a risky PR is detected but no smart model is configured, the review stays on the fast model (logged, never fails).
-- `off` (the default) preserves the existing primary/fallback behavior exactly (`review_route` output reports `legacy`).
-- The retry and failure-fallback machinery is unchanged — routing only picks which model it talks to.
-- The chosen route appears in the `review_route` output, the step summary, and the managed metadata marker; routing config is part of the precheck fingerprint, so changing it forces a fresh review.
-
-### 🪜 Escalation of insufficient fast reviews
-
-In `auto` mode, a fast review can also be **escalated after the fact**: the action evaluates the raw fast output and re-runs the review on the smart model when any enabled trigger fires:
-
-- `escalate_on_fast_request_changes` — the fast model wants changes; let the smart model confirm or overturn before a human is summoned.
-- `escalate_on_incomplete_required_checks` (default **false**) — the fast review never discussed one of the classifier's required checks. Off by default: a routine dependency/Renovate review that omits literal checklist phrases should not alone trigger smart escalation.
-- `escalate_on_fast_low_confidence` — the review is a **stub** (below ~80 chars, e.g. "LGTM.") or carries substantive "Unknowns or Needs Verification" content. Notes about unavailable CI, tests, or tool output alone do not trigger escalation because the smart model cannot manufacture missing evidence. A concise but real review is trusted **regardless of diff size**: the review length is no longer scaled with the diff. Genuinely under-reviewed risky PRs are still caught by `request_changes`, substantive Unknowns, blockers, and risk-flag routing.
-- `escalate_on_tool_or_evidence_blockers` — evidence providers reported a blocker, or tool requests executed and every one failed.
-- `escalate_on_tool_planning_failure` (default **false**) — the harness planning call failed before any tools ran. Off by default because a planning failure means the review proceeded with less evidence (the same situation as `tool_mode: off`), not that the PR is risky; the failure is still recorded in the step summary.
-- `escalate_on_dirty_baseline` — this is an incremental review and the previous review found issues; judging whether the delta resolves them is run on the smart model.
-
-Only the **final** review is published. The primary result is kept on the runner as `ai-output.primary.json` for debugging; if the smart model fails, the primary review is published instead (never a failed run because of escalation). `review_route` reports `escalated` and `escalation_reason` lists the trigger names; both also land in the step summary and the managed metadata marker, and the published review's `_Analysis engine:_` line carries the same story in human-readable form (`— routed smart (risk match: …)` vs `— escalated (…)` vs `— fallback (primary failed)`), so you can tell a deliberate smart review from an escalation or an availability fallback at a glance. Worst case is two model calls per review — the unchanged-diff skip and incremental scope keep that bounded.
-
-## 💾 Token-saving with incremental reviews
-
-When `review_scope: auto` (the default), the action performs a full PR review on the first run. On subsequent pushes to the same PR, it attempts an **incremental review** that only analyzes the delta since the last managed review. This can significantly reduce token usage for large PRs with multiple commits.
-
-Key behaviors:
-
-- **First run**: Full PR review (same as before).
-- **Later pushes**: Incremental review of only new changes.
-- **Fallback**: Automatically falls back to full review when incremental comparison is unsafe (force-push, rebase, base branch change, missing metadata, etc.).
-- **Verdict safety**: With `publish_mode: review_verdict`, approvals based on incremental reviews require a trusted clean full-review baseline. If the baseline is dirty, a forced re-review (the `ai-review` label) escalates to full scope to re-establish it — see [Forcing a re-review](#-forcing-a-re-review).
-- **Carried-forward findings (cumulative verdict)**: when a review requests changes, its findings are persisted in the managed metadata marker (`open_findings`). The next incremental review receives them as a high-priority corpus section and must answer each with a `resolution`: `resolved`, `still_open`, or `not_verifiable_from_delta`. Findings the model does not convincingly resolve survive into the new review's `findings` output, and a surviving blocker forces `request_changes` (`verdict_source: carry_forward`) — fixing one of three blockers cannot rubber-stamp the other two. The published review lists what this push resolved and what is still open, so the latest review always reflects total PR state (useful since superseded reviews are dismissed and hidden).
-- **Cross-run evidence memory (`tool_mode: native_loop`)**: a native_loop review gathers evidence with read-only tools (reading configs, fetching support matrices). A compact digest of that evidence is persisted in the same metadata marker (`evidence_digest`, tagged with the head SHA it was gathered at). The next incremental review receives it as a corpus section and reuses it — re-verifying only what the delta touched — instead of re-running the same reads and fetches. On by default (`tool_evidence_memory`); the framing is fail-safe (prior evidence is context, not ground truth, and may be stale).
-- **Header**: incremental reviews are titled `# AI Automated Review (incremental)`.
-
-You can force specific behavior:
-
-```yaml
-# Always do full reviews (original behavior)
-- uses: misospace/pr-reviewer-action@vX.Y.Z
-  with:
-    review_scope: full
-
-# Always attempt incremental (falls back safely)
-- uses: misospace/pr-reviewer-action@vX.Y.Z
-  with:
-    review_scope: incremental
-```
-
-## 🔧 Local model troubleshooting
-
-The action is designed local-model-first (ollama, llama.cpp, vLLM, or anything behind an OpenAI/Anthropic-compatible proxy like LiteLLM). The settings below cover the failure modes that come up most often with self-hosted endpoints.
-
-### 🌐 Base URL examples
-
-`ai_base_url` must point at the **OpenAI-compatible base** (the action appends `/chat/completions`, or `/messages` for `ai_api_format: anthropic`):
-
-```yaml
-# ollama on the same runner/host (note the /v1 — ollama's native API is not OpenAI-compatible)
-ai_base_url: http://localhost:11434/v1
-
-# ollama on another host on your network
-ai_base_url: http://192.168.1.50:11434/v1
-
-# llama.cpp llama-server
-ai_base_url: http://llama-server.internal:8080/v1
-
-# vLLM
-ai_base_url: http://vllm.internal:8000/v1
-
-# LiteLLM proxy (set ai_api_format to match the route's format; openai is typical)
-ai_base_url: http://litellm.internal:4000/v1
-```
-
-Self-hosted runners must be able to reach the endpoint — GitHub-hosted runners cannot reach `localhost` or LAN addresses on your network. Leave `ai_api_key` unset if the endpoint is unauthenticated; nothing is sent in that case.
-
-### 📏 Right-size the context budget with `model_context_tokens`
-
-The named `context_limit_mode` budgets assume large cloud-model windows (`normal` is roughly 55–70k tokens of corpus). Local models commonly run 8k–32k windows, and an overflowing prompt fails in confusing ways: the server returns `context length exceeded` (visible in the action log thanks to error-body preservation), or worse, silently truncates the prompt and the model returns malformed or irrelevant JSON.
-
-Set `model_context_tokens` to the window you actually serve the model with (e.g. ollama's `num_ctx`, llama.cpp's `--ctx-size`, vLLM's `--max-model-len`):
-
-```yaml
-model_context_tokens: "16384"   # derive corpus/diff/file budgets from the real window
-ai_max_tokens: "2048"           # reserved for the model's reply within that window
-```
-
-The action reserves `ai_max_tokens` plus prompt headroom and converts the rest to byte budgets conservatively (~3 bytes/token). Check the run's step summary: it shows the active budget and whether the diff/corpus were truncated.
-
-### 🧱 Get reliable JSON out of small models with `ai_response_format`
-
-Small models often wrap their JSON in prose or markdown fences. The parser tolerates a lot, but structured output is more reliable when the server supports it:
-
-```yaml
-ai_response_format: json_object   # broad support: ollama, vLLM, llama.cpp server, LiteLLM
-# or, where supported (enforces the exact verdict/review_markdown schema):
-ai_response_format: json_schema   # vLLM guided decoding, llama.cpp grammars, newer servers
-```
-
-If the endpoint rejects the request after enabling this (HTTP 400 mentioning `response_format`), the server does not support that mode — drop back to `json_object` or `off`. Ignored entirely for `ai_api_format: anthropic`.
-
-> **Fireworks / LiteLLM note:** grammar-constrained decoding under `json_schema` can cause some models (e.g. `glm-4p5`, `qwen3-coder`) to under-emit `\n` inside the `review_markdown` string, producing a single-line wall of bolded headings. The action validates that a payload containing multiple `## ` heading markers also contains newlines and will fail such a response into the retry path — but the reliable fix is to use `ai_response_format: json_object` for Fireworks / LiteLLM endpoints.
-
-### ⏱️ Timeouts, streaming, and retries
-
-- **Slow prompt eval** (big corpus, CPU offload): raise `ai_request_timeout_sec` (default 300). The tool-planning call is non-streaming and has its own `tool_planning_timeout_sec` — raise it too if planning times out.
-- **Proxies with idle-read timeouts** (e.g. Cloudflare's ~100s edge timer): keep `ai_stream: "true"` (the default) so bytes flow before the timer fires.
-- **Models that reject sampling params**: set `ai_temperature: ""` to omit the field entirely; set `ai_tokens_param: max_completion_tokens` for newer OpenAI reasoning models.
-- **Endpoint not always up** (homelab): configure `ai_fallback_base_url`/`ai_fallback_model` (e.g. a small cloud model) or set `on_model_failure: notice` so the PR gets a visible explanation instead of a bare red check.
-- **Don't burn 10 minutes on a dead endpoint**: the defaults (`ai_primary_retries: "8"`, 15s delay with backoff, 300s request timeout) are tuned for flaky-but-alive endpoints and can spend ~10 minutes before giving up. If your endpoint is either up or down (typical homelab), use a low-retry profile:
-
-```yaml
-ai_primary_retries: "2"
-ai_primary_retry_delay_sec: "5"
-ai_connect_timeout_sec: "10"
-on_model_failure: notice   # visible explanation instead of a long red check
-```
-
-### 🩺 Quick symptom table
-
-| Symptom | Likely cause | Fix |
-| --- | --- | --- |
-| `curl transport error (exit 7)` in logs | endpoint unreachable from the runner | check `ai_base_url`, runner network, server is listening |
-| HTTP 404 from the endpoint | base URL missing `/v1` (ollama) or wrong `ai_api_format` | use the OpenAI-compatible base path |
-| `context length exceeded` in the logged error body | corpus exceeds the served window | set `model_context_tokens` (and/or lower `ai_max_tokens`) |
-| Verdict parse failures, retries, then fallback | model wraps JSON in prose | set `ai_response_format: json_object` |
-| Reviews time out behind a proxy | idle-read timer on non-streamed response | keep `ai_stream: "true"` |
-| HTTP 400 mentioning `temperature` | model rejects non-default sampling | `ai_temperature: ""` |
-
-## 📝 Notes
-
-- **Reserved comment markers**: The managed PR comment uses HTML comment markers for internal metadata. These are reserved and must not appear in model-generated review markdown:
-  - `<!-- ai-pr-review-fingerprint:<value> -->` — stable patch + config fingerprint used by the precheck to skip unchanged diffs.
-  - `<!-- ai-pr-review-sha:<sha> -->` — PR head SHA used to detect out-of-date reviews.
-
-  The action strips any matching markers from model output before publishing (see `scripts/strip_metadata_markers.py`). The precheck parser reads only the **first** occurrence of each marker for defense in depth.
-- `ai_api_format=openai` posts to `/chat/completions` and parses `choices[0].message.content`.
-- `ai_api_format=anthropic` posts to `/messages` and parses only `content[]` blocks where `type == "text"`.
-- The tool harness planner uses the primary `ai_api_format`; fallback settings apply only to the final review call.
-- `system_prompt` takes precedence over `system_prompt_file`.
-- `system_prompt_file` takes precedence over the bundled generic prompt.
-- With `system_prompt_mode: append`, the supplied prompt does not replace the default — it is appended to the conditionally-assembled bundled default as a repo-specific addendum, so you can add conventions without copying (and re-syncing) the whole default.
-- `review_verbosity` tunes the bundled default's output length (`normal` / `concise`) without a prompt override. It is a fragment of the assembled default, so a `replace`-mode `system_prompt` ignores it; with `system_prompt_mode: append` both apply, dial first and repo addendum last.
-- `standards_file` is optional; if blank, the action checks `standards_file_candidates` in order and uses the first file found. `AGENTS.md` is checked first by default, then `CLAUDE.md`, making the action compatible with both Claude Code and non-Claude Code setups.
-- By default, the action computes a stable patch fingerprint with `git patch-id --stable` and skips the LLM call when that fingerprint matches the most recent managed review comment. This avoids token spend on rebases and other history-only changes.
-- `publish_review_comment` uses `gh pr comment --edit-last --create-if-none`, so the comment is managed by the token identity used in the workflow.
-- `context_limit_mode` reduces the amount of PR data sent to the LLM. Use `minimal` for models with very small context windows. This skips nothing but truncates more aggressively.
-- `evidence_providers_file` accepts JSON only. It can be either an object with `providers: []` or a top-level provider array.
-- Provider `command` accepts either a shell string (executed via `bash -lc`) or an argument array (invoked directly). **Argv arrays are strongly recommended** to avoid shell injection risks. Each provider can override `timeout_sec` and `max_output_bytes`.
-- Provider output is appended to the review corpus under an `Evidence Providers` section.
-- `tool_mode=native_loop` lets the model gather read-only evidence via native tool calls before producing the verdict (bounded by `tool_max_requests`, `tool_max_rounds`, and `tool_loop_wall_clock_sec`); a model that issues no tool calls degrades to a corpus-only review.
-- Tool harness output is appended to the review corpus under `Tool Harness Findings`.
-- Tool harness planning treats corpus content as untrusted data and uses strict tool/path/host allowlists with output redaction. The `run_command` tool does not execute arbitrary shell text; it accepts only named read-only command definitions (`git_status_short`, `git_diff_stat`, `git_diff_name_only`) and runs them argv-only without `bash -lc`.
-- Evidence providers and tool harness are both disabled by default on cross-repository PRs (`*_enable_for_forks=false`).
-- `gh_api` defaults to current-repo scope only. Use `tool_allowed_gh_api_repos` to allow specific upstream repos, or `*` to allow any repository while keeping the path denylist and endpoint allowlist active.
-- For local models, reduce `tool_planning_max_context_bytes` and `tool_planning_max_tokens`, and increase `tool_planning_timeout_sec` as needed.
-- Set `tool_failure_enforcement=true` to fail closed when tool harness planning fails or when every tool request fails.
-- Use `tool_min_successful_requests` (for example `1`) to enforce a minimum successful tool-evidence threshold when the planner attempted tool requests.
-- Model requests use `curl -q` so user-level `.curlrc` timeouts do not unexpectedly cancel long-running local model calls.
-
-## ✅ Validation
-
-This repo includes a local smoke test that exercises the action logic against a real GitHub pull request while using a mock OpenAI/Anthropic-compatible API server.
-
-Run it with a specific PR:
-
-```bash
-PR_NUMBER=6757 tests/smoke_test.sh
-```
-
-Or let it pick the most recent open PR in `misospace/pr-reviewer-action`:
-
-```bash
-tests/smoke_test.sh
-```
-
-The smoke test validates:
-
-- GitHub PR data collection through `gh`
-- review corpus assembly
-- OpenAI-compatible `chat/completions` and Anthropic-compatible `messages` response parsing
-- output parsing and action output generation
-
-Copyable workflows are included in [`examples/`](examples):
-
-- [`examples/workflow-self-hosted.yml`](examples/workflow-self-hosted.yml)
-- [`examples/workflow-cloud.yml`](examples/workflow-cloud.yml)
+No Action input controls this: the signatures are a fixed allowlist. Every failure the classifier leaves alone (an unrecognized 429, a 5xx, a network/timeout failure) is **ambiguous**, and ambiguous primary failures are hard-bounded (#1305): at most **one short retry** (tier sleeps capped at 5 s), then the run hands off promptly to the configured fallback (`ai-fallback-model`). `ai-primary-retries` remains a total-attempt cap but can no longer buy more than that allowance, and `ai-primary-retry-delay-sec` is honoured only when smaller than the 5 s cap — primary-to-fallback latency never depends on classifying provider prose correctly. Residual per-attempt latency is the transport's own same-request retry tree (3 attempts, 1 s/2 s, a provider `Retry-After` honoured up to 30 s) and each attempt's configured `ai-request-timeout-sec`.
+
+## 📚 Documentation
+
+| Topic | Page |
+|---|---|
+| Every input and output, with defaults | [Inputs and outputs](docs/inputs.md) |
+| What the v4 cutover changed and how to migrate | [Review pipeline](docs/review-pipeline.md) |
+| What the reviewer sees and how to steer it (standards, prompts, evidence, CI) | [Context and evidence](docs/context-and-evidence.md) |
+| The terminal review loop, its tools and budgets | [Tool loop](docs/tool-loop.md) |
+| Verdict policies, publish modes, re-reviews | [Verdicts and publishing](docs/verdicts-and-publishing.md) |
+| Endpoints and fallback routing | [Models and routing](docs/models-and-routing.md) |
+| Review marker fields and the step summary | [Telemetry](docs/telemetry.md) |
+| Default-off experimental features | [Opt-in features](docs/opt-in-features.md) |
+| Local model issues and common misconfigurations | [Troubleshooting](docs/troubleshooting.md) |
+| Repository-owned config file | [Repository config](docs/repository-config.md) |
+| Reviewing on Tangled (experimental) | [Tangled](docs/tangled.md) |
+| Reviewing on GitLab (the controller daemon serves it) | [GitLab](docs/gitlab.md) |
+| Reviewing pull requests from forks | [Fork reviews](docs/fork-review.md) |
+| Upgrading from v2 | [v2 → v3 migration](docs/v3-migration.md) |
+| Upgrading from v3 | [v3 → v4 migration](docs/v4-migration.md) |
+
+Copyable workflows: [`examples/workflow-self-hosted.yml`](examples/workflow-self-hosted.yml) and [`examples/workflow-cloud.yml`](examples/workflow-cloud.yml).
 
 ## 📌 Version pinning and releases
 
-The action is versioned via Git tags (e.g., `v2.0.5`). The examples in this README use a floating major tag as a shorthand; in production workflows, pin to a specific version tag or commit SHA for reproducible runs:
+The action is versioned with Git tags. `@v3` is a floating major tag; for reproducible runs, pin a release tag or its commit SHA (Renovate keeps either current):
 
 ```yaml
-# Pin to a specific release tag (recommended)
-- uses: misospace/pr-reviewer-action@v2.0.5
-
-# Pin to a specific commit (most stable during development)
-- uses: misospace/pr-reviewer-action@b36ea146c6563a3f49a5b9a232d411f6cf970474 # v2.0.5
+- uses: misospace/pr-reviewer-action@v3.1.0
+# or
+- uses: misospace/pr-reviewer-action@aa12ad9909b1ee8a5a7fe00dceeb1a8c97ab27dd # v3.1.0
 ```
 
-### 🔒 Self-review version pinning
-
-This repository's own self-review workflow (`.github/workflows/ai-pr-review.yaml`) dogfoods the action via `uses: $/` — a GitHub Actions shorthand that resolves to the current repository's checked-out commit. This means every PR review runs against the exact code under test, catching regressions in the action itself before they reach users.
+Release tags point at a build commit that contains `dist/`; `main` does not carry the bundle. Releases are cut by merging the standing `release: X.Y.Z` pull request that release-please maintains.
 
 ### 🗓️ Versioning policy
 
-Releases are cut when features or fixes are ready (no fixed cadence). Tags are `vX.Y.Z` semver, decided by the change's effect on consumers' workflows:
+- **Patch** (`Z`): bug fixes, docs, performance work and internal refactors.
+- **Minor** (`Y`): new inputs, outputs, tools or modes, and deliberate changes to the reviewer's operating point (such as the v3.1.0 tool budget). Release notes call out anything that changes review behavior.
+- **Major** (`X`): anything that can require editing your workflow, such as removing or renaming inputs/outputs or dropping platform support.
+- **Deprecations** keep working, with a log warning, for the rest of the current major.
+- **`source-vX.Y.Z` tags** mark each release's source commit on `main` for release tooling. They have no `dist/`, so never pin to them.
+- **Pre-releases** (`vX.Y.Z-rc.N`) never move the floating major tag.
 
-- **Patch** (`Z`): bug fixes, docs, performance work, and internal refactors. No new inputs or outputs; published review content only changes as a consequence of a fix. Safe to take blind on a floating major tag.
-- **Minor** (`Y`): new inputs, outputs, tools, or modes — always additive. New inputs default to the previous behavior (typically off), so an un-edited workflow behaves identically after upgrading.
-- **Major** (`X`): anything that can require a consumer to edit their workflow — removing or renaming inputs/outputs, changing a default that alters the published review or verdict behavior, or dropping platform support. Breaking changes are batched into majors rather than trickled through deprecation cycles.
-- **Deprecations**: a deprecated input keeps working (with a log warning) for the remainder of the current major and is removed in the next one. Deprecations and removals are always called out in the release notes.
-- **Pre-releases**: `vX.Y.Z-rc.N` tags are supported for testing a release candidate. Pre-releases are marked as such on GitHub Releases and do **not** advance the floating major tag, so `@vX` consumers never receive an RC.
+Published release notes get rewritten from the raw changelog — see [`docs/release-notes.md`](docs/release-notes.md) for the house style and the procedure.
 
-To publish, run **Actions → Manual Release → Run workflow** with the target version. The workflow tags protected `main`, advances the matching floating major tag (`v1`, `v2`, and so on; stable releases only), and creates the GitHub release.
+Subscribe to [GitHub Releases](https://github.com/misospace/pr-reviewer-action/releases) to follow changes.
 
-To stay current, subscribe to [GitHub Releases](https://github.com/misospace/pr-reviewer-action/releases) or enable Renovate to track the `misospace/pr-reviewer-action` dependency.
+### 🚚 v2 to v3 migration history
+
+The earlier v2-to-v3 migration changed review scope and removed legacy outputs. Those notes describe that migration, not the current review contract. See [v2 to v3 migration](docs/v3-migration.md) for the historical mapping and [the review pipeline](docs/review-pipeline.md) for current behavior.
+
+## 🧪 Development
+
+A clean checkout is one noninteractive command:
+
+```bash
+scripts/bootstrap.sh
+```
+
+It verifies (and if needed installs) the pinned [mise](https://mise.jdx.dev) launcher, installs the locked toolchain, and runs `npm ci`. Everything is user-scoped and digest-verified — no privileged installs, no global config or git-hook changes. It runs no tests, formatters or generators, and it is idempotent and convergent: a re-run re-checks the prerequisites and re-runs `npm ci`, so it is safe to repeat. It fails with a clear message if `pgrep`/`pkill` (procps) are missing, because process-tree cleanup and gate preflight refuse to run without them.
+
+The Node version pin lives in [`.mise/config.toml`](.mise/config.toml), where it tracks CI's `node-version: '26'` and the `@types/node` major in `package.json`; [`.mise/mise.lock`](.mise/mise.lock) pins its download checksums. The shipped action still declares the `node24` runtime (`runs.using`), because the Actions runner has no `node26` selector yet; CI re-runs the full suite on Node 24 (`validate-runtime-floor`) so the Node-26 typings can never green-light an API the shipped runtime lacks. The launcher is installed into a user-scoped directory that is often not on `PATH`, so bootstrap prints the exact `export PATH=…` line to run (and to add to your shell rc). Reuse that environment with `mise exec -- <command>`, or run:
+
+```bash
+mise run check   # fast static validation (typecheck)
+mise run test    # the action runtime, end-to-end against mock platform and model servers
+```
+
+`npm ci && npm run typecheck && npm test` stays authoritative for CI and for anyone without mise (as does `npm run build` for the release bundle — `dist/` is not committed).
+
+The project uses TypeScript and `node --test`. `npm test` covers the action runtime, repository structural gates, and the deterministic offline semantic corpus.
+
+Contributor and agent docs (code map, architecture, review pipeline) start at [`AGENTS.md`](AGENTS.md).
 
 ## 🔐 Security
 
 See [SECURITY.md](SECURITY.md) for the threat model, controls, and operational guidance.
 
+### Fork PR reviews
+
+Pull requests from forks are reviewed by a separate, privilege-separated
+workflow (`ai-pr-review-fork.yaml`): default-deny behind the maintainer-only
+`ai-review-fork` label, local models only, no fork code ever checked out or
+executed in the privileged run, and bounded compute. The same-repository
+dogfood reviewer skips fork PRs cleanly. See
+[docs/fork-review.md](docs/fork-review.md) for the threat model, the
+authorization flow, and the required `FORK_*` configuration.
+
 ## 📄 License
 
-[MIT](LICENSE)
+[AGPL-3.0-only](LICENSE). Earlier MIT grants remain valid; the original MIT notice is preserved in [LICENSES/MIT.txt](LICENSES/MIT.txt). See [licensing and corresponding source](docs/licensing.md).
 
 ---
 

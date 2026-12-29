@@ -1,0 +1,477 @@
+# pr-reviewer self-hosted chart values (#738 Phase B).
+#
+# Structure: the STANDARD MODE sections below (#1765, #1768) let an
+# operator state deployment intent — a forge, a model, an adopted
+# repository set, and the exposure (webhook/admin listener wiring, the
+# Services with stable backend names, the HTTPRoute rules, the
+# ServiceMonitor target port, and the NetworkPolicy gateway ingress) —
+# and the chart synthesizes the controller's instance config and derives
+# the surrounding wiring. `controller` carries the controller daemon's wiring plus the
+# bjw-s `common` library passthrough sections (`controllers`, `service`,
+# `persistence`, `secrets`, `serviceAccount`, `defaultPodOptions`, …)
+# rendered for the controller component — the ADVANCED escape hatch;
+# enabling the same concern through both layers fails the render rather
+# than silently merging. `workerExecutor` provisions the namespace-scoped
+# RBAC/service account/PVCs the #734 Kubernetes executor needs. The chart
+# NEVER deploys PostgreSQL — `controller.controlPlaneUrl` (or an existing
+# secret) points at operator-provided PostgreSQL.
+
+# ── standard mode: instance-config intent (#1765) ─────────────────────
+# Structured values the chart compiles into the controller's #727
+# instance config (mounted for you — no `controller.instanceConfig`
+# needed). Setting ANY content below activates standard mode and
+# contradicts the raw `controller.instanceConfig` /
+# `instanceConfigExistingSecret` escape hatch and every advanced entry
+# that would own the same facts (`controller.forgeAuth`, `controller
+# .credentials`, `controller.reconcile.repos` / `.githubInstallationId`).
+# Product defaults (unknown-profile-policy: reject, the GitHub API
+# endpoint, stable internal names) are the chart's, not operator
+# boilerplate. With `workerExecutor.mode: kubernetes` the generated
+# document also carries the synthesized default executor profile (#1766),
+# so a Kubernetes-worker install needs no operator-authored executor
+# configuration at all.
+config:
+  # The adopted repository set (GitHub `owner/name`): the single source for
+  # BOTH the instance config's adoption allowlist AND the reconciliation
+  # poll's repository targets. Required non-empty in standard mode. The
+  # chart adopts them (discovered-default: adopt), so a listed repository
+  # is enabled; its own `enabled: false` config still turns review off.
+  # Standard mode generates a GitHub forge, so entries stay two-segment; a
+  # nested GitLab `group/subgroup/project` is adopted through the raw
+  # `controller.instanceConfig` surface (that grammar accepts it, #1810).
+  repos: []
+  github:
+    # The GitHub App identity. `appId` and `installationId` are required;
+    # the App's PEM private key comes from an existing Secret NAME
+    # (`existingSecret`, key `secretKey` — default private-key.pem, the
+    # documented key name) or an inline `secret` — exactly one.
+    appId: ""
+    installationId: ""
+    existingSecret: ""
+    secretKey: "private-key.pem"
+    secret: ""
+    # Forge API endpoint. Only set this for GitHub Enterprise Server;
+    # the chart default (https://api.github.com) is the product default.
+    endpoint: ""
+  model:
+    # One model profile: OpenAI- or Anthropic-wire endpoint plus model
+    # id. The API key comes from an existing Secret NAME
+    # (`existingSecret`, key `secretKey` — default api-key) or an inline
+    # `secret` — exactly one.
+    endpoint: ""
+    model: ""
+    apiFormat: "openai"
+    existingSecret: ""
+    secretKey: "api-key"
+    secret: ""
+  # Concurrent reviews the controller dispatches at most (1..256).
+  # Unset keeps the product default; this maps to the instance config's
+  # queue.max-concurrent-reviews, not an environment override.
+  concurrency: null
+
+# ── standard mode: exposure intent (#1768) ────────────────────────────
+# No port fields here on purpose: the webhook port is `controller.webhook.port`
+# and the admin port is `controller.admin.port` (chart defaults 8080/8081);
+# an explicit advanced listener-port override stays first-class and the
+# derived Service ports follow it.
+
+webhook:
+  # Enable the forge webhook intake and derive its listener, Service
+  # (`<release>-webhook`), and HTTPRoute rule. Contradicts the advanced
+  # `controller.webhook.*` listener and Service wiring (including any
+  # advanced secret material or Service block, which would otherwise
+  # silently shadow this section).
+  enabled: false
+  # The request path forge deliveries POST to. Default /hook; a Gitea or
+  # GitLab instance MUST set its canonical intake path here
+  # (/webhooks/gitea, /webhooks/gitlab) — those forges reject anything
+  # else, and the chart cannot read the forge kind from the instance
+  # config. GitHub and Forgejo deliveries are path-agnostic. Refused:
+  # any value overlapping the reserved admin surface (Gateway API
+  # PathPrefix matching is element-based and ignores trailing slashes,
+  # so /admin/, /admin/api, and //admin all resolve to the reserved
+  # /admin, /auth, and /dashboard rules), and degenerate spellings
+  # (empty // or dot . / .. segments) whose rendered rule would never
+  # match — silently dead deliveries.
+  path: /hook
+  # The intake secret's existing Secret NAME (key: webhook-secret), or an
+  # inline `secret` — exactly one, never both.
+  existingSecret: ""
+  secret: ""
+
+dashboard:
+  # Enable the admin listener (token auth) with the operations dashboard,
+  # and derive its Service (`<release>-admin`) plus the route's `/admin`,
+  # `/auth`, `/dashboard`, and native `GET /` rules. Contradicts the
+  # advanced `controller.admin.*` listener, token, and Service wiring
+  # (and OIDC auth mode, which needs the advanced surface).
+  enabled: false
+  # The admin bearer token's existing Secret NAME (key: token), or an
+  # inline `secret` — exactly one, never both. The shell itself carries
+  # no data; this token guards the admin API behind it.
+  existingSecret: ""
+  secret: ""
+
+route:
+  # Render an HTTPRoute (gateway.networking.k8s.io/v1) from exposure
+  # intent. Requires `webhook.enabled` or `dashboard.enabled` as the
+  # backend, plus the two operator-owned facts below. Rules, in order:
+  # the intake path (webhook.path) → webhook Service; /admin and /auth →
+  # admin Service; /dashboard (the shell's own asset prefix) and exact /
+  # → admin Service. Paths are preserved (no URLRewrite, no filters);
+  # /metrics and /healthz are never routed and there is no catch-all.
+  enabled: false
+  hostnames: []
+  # Gateway API ParentReference objects (name, namespace, …), verbatim.
+  # A parentRef's namespace also scopes the NetworkPolicy gateway ingress
+  # allowance for the admin port.
+  parentRefs: []
+  # Advanced escape hatch: a COMPLETE HTTPRoute manifest rendered
+  # verbatim (requires enabled: true). Mutually exclusive with
+  # hostnames/parentRefs; no NetworkPolicy allowance is derived for it.
+  raw: {}
+
+monitoring:
+  serviceMonitor:
+    # Enable the ServiceMonitor; its target port derives from the admin
+    # listener (a `serviceMonitor.port` override must still equal the
+    # admin port — metrics are served only there). Requires the admin
+    # surface (standard dashboard or advanced `controller.admin`).
+    enabled: false
+
+controller:
+  enabled: true
+
+  # ── controller wiring (chart-owned; consumed by the env template) ──
+
+  # ADVANCED raw mode: either inline YAML (rendered into a
+  # chart-managed Secret and mounted at /config/instance-config.yaml) or
+  # an existing Secret's key. Both must stay empty when the standard
+  # `config` section is active — it generates this document instead.
+  instanceConfig: ""
+  instanceConfigExistingSecret:
+    name: ""
+    key: "instance-config.yaml"
+
+  # The #736 PostgreSQL control-plane DSN. Either the DSN string (stored
+  # in a chart-managed Secret) or an existing Secret — the chart never
+  # deploys its own database.
+  controlPlaneUrl: ""
+  controlPlaneUrlExistingSecret:
+    name: ""
+    key: "dsn"
+
+  # Controller-owned roots (PR_REVIEWER_* contract): absolute paths
+  # mounted from `persistence` below. Keep paths and mounts in sync.
+  paths:
+    durableStateDir: /var/lib/pr-reviewer/state
+    runsRoot: /var/lib/pr-reviewer/runs
+    workspaceCacheRoot: /var/lib/pr-reviewer/cache
+
+  # Forge webhook intake (PR_REVIEWER_WEBHOOK_PORT/_SECRET). The secret
+  # is required whenever the intake is enabled — the daemon refuses to
+  # serve an unauthenticated intake.
+  webhook:
+    enabled: false
+    port: 8080
+    secret: ""
+    existingSecret:
+      name: ""
+      key: "webhook-secret"
+
+  # The #737 admin listener. Token mode requires a bearer token; OIDC mode
+  # adds browser sessions while retaining an optional token for automation.
+  # The chart binds the listener to the pod-wide wildcard so probes and
+  # Prometheus can reach it; network policy remains an ingress guard.
+  admin:
+    enabled: false
+    port: 8081
+    token: ""
+    existingSecret:
+      name: ""
+      key: "token"
+    auth:
+      mode: token
+      oidc:
+        issuer: ""
+        clientId: ""
+        redirectBase: ""
+        allowedSubjects: []
+        allowedEmails: []
+        allowedGroups: []
+        sessionTtlMinutes: 480
+        clientSecret: ""
+        existingSecret:
+          name: ""
+          key: "client-secret"
+    # The #742 operations dashboard (PR_REVIEWER_ADMIN_DASHBOARD). Off by
+    # default: the variable stays absent, which is the controller's OFF
+    # state (/dashboard answers the fixed 404). true renders
+    # PR_REVIEWER_ADMIN_DASHBOARD=true. The shell is unauthenticated and
+    # holds no data; who can REACH it stays the admin bind address' and
+    # the NetworkPolicy's call. Requires admin.enabled.
+    dashboard: false
+
+  # #1855 exact-head review checkpoint recovery
+  # (PR_REVIEWER_CHECKPOINTS). Off by default: the variable stays absent,
+  # which is the controller's OFF state — no checkpoint context is put on
+  # any execution envelope and the review path never writes the durable
+  # checkpoint table. true renders PR_REVIEWER_CHECKPOINTS=true: the
+  # daemon forwards each worker's turn-boundary investigation checkpoint
+  # into the control-plane store under its own run lease, and hands it to
+  # the next attempt of the same job, so a crashed review resumes without
+  # re-paying completed reads. Needs no configuration beyond the
+  # control-plane DSN the controller already has. See
+  # docs/architecture/review-checkpoint-resume.md.
+  checkpoints: false
+
+  # #1911: the AGPL §13 corresponding-source offer — the URL remote users are
+  # offered the deployed version's complete corresponding source at. A modified
+  # deployment sets this to its OWN source (its fork); it must never point at
+  # unmodified upstream in place of the deployed version's source. Unset renders
+  # no offer env at all: the controller never invents one, and never substitutes
+  # upstream for the deployed version's.
+  sourceOffer: ""
+
+  # Poll configured repositories for open PR heads every 15 minutes by
+  # default, independently of webhook delivery. Webhooks are optional,
+  # faster hints; both paths deduplicate to the same review generation.
+  # No repos configured => no sweep is started. Never discover repos beyond
+  # this trusted list; disabling explicitly also turns off the sweep.
+  # On GitHub, `githubInstallationId` is the App installation the instance
+  # serves: it is REQUIRED for the poll and is also the webhook intake's
+  # repair for a delivery that omitted `installation.id` (#1723), so it is
+  # emitted whenever set even with the sweep disabled.
+  reconcile:
+    enabled: true
+    intervalMs: 900000
+    repos: []
+    githubInstallationId: ""
+
+  # Forge material. Exactly one platform per instance (the controller
+  # serves one forge); the private key/token ALWAYS come from a Secret —
+  # inline values exist only for throwaway environments.
+  forgeAuth:
+    platform: github
+    github:
+      appId: ""
+      appPrivateKey: ""
+      appPrivateKeyExistingSecret:
+        name: ""
+        key: "private-key.pem"
+    forgejo:
+      token: ""
+      existingSecret:
+        name: ""
+        key: "token"
+
+  # #735 credential material: map of credential reference (as named in
+  # the instance config's model profiles) to either an inline value or an
+  # existing Secret. Rendered env name: PR_REVIEWER_CREDENTIAL_<REF>
+  # (uppercased, non-alphanumeric mapped to `_`). These are startup
+  # environment snapshots; rotate the Secret together with a controller
+  # rollout/restart.
+  credentials: {}
+
+  # Follow-up Q&A lane; disabled unless a model id is named.
+  followUp:
+    model: ""
+    mentions: []
+
+  # Additional operator environment entries (k8s EnvVar list), appended
+  # after the chart-wired variables.
+  env: []
+
+  # ── bjw-s common passthrough (rendered for the controller) ──
+
+  # Guarded operator label surfaces for controller pods and their
+  # selector; full rules: docs/self-hosted-deployment.md ("Custom pod
+  # labels").
+  defaultPodOptions:
+    automountServiceAccountToken: false
+    terminationGracePeriodSeconds: 60
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      runAsGroup: 1000
+      # The worker executor pins worker pods to uid/gid 65532
+      # (WORKER_RUN_AS_ID); sharing group 65532 via fsGroup (setgid
+      # propagation on the shared claims) is what lets the controller read
+      # the worker's result file and the worker read the controller's
+      # envelope across the uid boundary (#1631).
+      fsGroup: 65532
+      fsGroupChangePolicy: OnRootMismatch
+      seccompProfile:
+        type: RuntimeDefault
+
+  controllers:
+    main:
+      containers:
+        main:
+          # #1762: the upstream controller image is the chart's own default.
+          # A published chart X.Y.Z renders
+          # ghcr.io/misospace/pr-reviewer-controller:X.Y.Z (the release
+          # coordinate the chart already knows) with no image values at all.
+          # Configure this section only to point at a mirror/private registry,
+          # to set an alternate tag, or to pin exact bytes with `digest`.
+          # The empty `tag` resolves to Chart.appVersion at render time
+          # (pr-reviewer.controller.configure): the bjw-s common library
+          # requires an explicit tag or digest and never consults appVersion
+          # itself. An explicit `digest` alone is a complete pin (rendered
+          # repository@digest).
+          image:
+            repository: ghcr.io/misospace/pr-reviewer-controller
+            pullPolicy: IfNotPresent
+            tag: "" # resolved to the chart's appVersion (the release coordinate)
+            digest: "" # optional exact-byte operator pin (sha256:...)
+          # env is chart-managed (rendered from the wiring above); use
+          # `controller.env` for operator additions.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+
+  service:
+    webhook:
+      enabled: false
+      controller: main
+      type: ClusterIP
+      ports:
+        webhook:
+          port: 8080
+
+  # runs and workspace-cache are the standard shared worker/controller
+  # claims. Their mount roots come from controller.paths (single source)
+  # and Kubernetes-executor mappings are derived from these entries. Use
+  # existingClaim for operator-provided claims; the chart renders
+  # chart-created ones as <fullname>-runs / <fullname>-workspace-cache.
+  # Every standard entry must keep a writable mount at its paths root;
+  # extra mounts (including advancedMounts) are additive.
+  persistence:
+    durable-state:
+      type: persistentVolumeClaim
+      accessMode: ReadWriteOnce
+      size: 1Gi
+      # Controller-internal state survives uninstalls and chart renames
+      # (#1767 pins the claim name deterministically; retain keeps the
+      # PVC when the chart no longer renders it).
+      retain: true
+    runs:
+      type: persistentVolumeClaim
+      accessMode: ReadWriteOnce
+      size: 5Gi
+    workspace-cache:
+      type: persistentVolumeClaim
+      accessMode: ReadWriteOnce
+      size: 5Gi
+    tmp:
+      type: emptyDir
+      globalMounts:
+        - path: /tmp
+
+  serviceAccount:
+    main:
+      enabled: true
+      # The controller SA token is mounted ONLY when the Kubernetes
+      # worker executor is enabled (the executor talks to the cluster
+      # API); otherwise the controller needs no cluster identity.
+
+# ── worker-executor provisioning (#734/#738) ──────────────────────────
+# The worker Jobs themselves are created by the controller's Kubernetes
+# executor. This section provisions surrounding objects and owns deployment
+# defaults passed to the controller as typed defaults.
+workerExecutor:
+  # disabled: nothing is provisioned. kubernetes: create the worker
+  # service account, the namespace-scoped Role/RoleBinding the
+  # controller's service account needs, and the shared volume claims — and,
+  # in standard config mode, synthesize the default executor profile from
+  # this section plus the release namespace (#1766).
+  mode: disabled
+  # Namespace the worker Jobs run in (default: the release namespace).
+  namespace: ""
+  # Concurrent reviews the synthesized executor profile admits (#1766);
+  # 1..64. This is the profile-level cap, distinct from `config.concurrency`
+  # (the instance-wide queue cap). Unset keeps the runtime default. Under
+  # raw instance-config mode the profile is operator-authored, and with
+  # `mode: disabled` no profile is synthesized, so setting this fails the
+  # render rather than being ignored.
+  maxReviews: null
+  serviceAccount:
+    create: true
+    # Dedicated worker service account; the executor never falls back to
+    # `default` and the worker pods never mount its token.
+    name: pr-reviewer-worker
+  rbac:
+    create: true
+  # Authoritative worker deployment defaults. The default repository is the
+  # upstream published worker image; operators building a private worker must
+  # override it. In Kubernetes mode these are consumed by the controller as
+  # typed defaults via
+  # PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS. The profile may omit image,
+  # resources, and TTL to inherit; explicit profile values win.
+  image:
+    repository: ghcr.io/misospace/pr-reviewer-worker
+    tag: "" # defaults to the chart appVersion (the release coordinate)
+    digest: "" # optional exact-byte operator pin (sha256:...)
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  ttlSecondsAfterFinished: 1800
+  # Extra worker pod labels; guard rules: docs/self-hosted-deployment.md
+  # ("Custom pod labels").
+  podLabels: {}
+  # Additional, non-standard PVCs for worker Jobs. The standard shared
+  # runs and workspace-cache claims derive from controller.persistence;
+  # Kubernetes mode passes their claim/root mappings to the controller for
+  # profiles without explicit volumes to inherit.
+  volumeClaims: []
+
+# ── network policy ─────────────────────────────────────────────────────
+# Opt-in only (default OFF). When enabled: controller ingress denies all except
+# webhook/additionalIngress; controller egress allows DNS, PostgreSQL (5432) and
+# TLS (443) for the forge API and model endpoints. Worker egress: DNS and
+# TLS only by default (the worker's envelope/result travel over shared
+# volumes); a non-TLS in-cluster model endpoint additionally needs
+# `workerAdditionalEgress`, because WORKERS call the model endpoint too:
+#
+#   workerAdditionalEgress:
+#     - to:
+#         - namespaceSelector:
+#             matchLabels:
+#               kubernetes.io/metadata.name: llm
+#           podSelector:
+#             matchLabels:
+#               app.kubernetes.io/name: litellm
+#       ports:
+#         - protocol: TCP
+#           port: 4000
+networkPolicy:
+  enabled: false
+  additionalIngress: []
+  additionalEgress: []
+  # Worker-only egress extension (#1709): appended verbatim to the WORKER
+  # policy, never the controller's. Requires networkPolicy.enabled and
+  # workerExecutor.mode: kubernetes, or the render fails.
+  workerAdditionalEgress: []
+
+# ── service monitor ────────────────────────────────────────────────────
+# The admin listener serves /metrics on its port and the chart binds it
+# to the pod-wide wildcard whenever the admin surface is enabled, so a
+# Prometheus scrape works out of the box (bounded by the NetworkPolicy
+# and the admin bearer token). Requires the admin surface enabled.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  port: null # empty/null = derived from controller.admin.port
+  path: /metrics
+  labels: {}
+
+# Global values are passed through to the common library untouched.
+global: {}

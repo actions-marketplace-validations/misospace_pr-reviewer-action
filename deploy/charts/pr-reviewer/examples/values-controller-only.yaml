@@ -1,0 +1,77 @@
+# Controller-only example: a Forgejo instance with an in-process local
+# executor (the controller spawns the worker bundle directly), every
+# secret taken from operator-provided Secrets, PostgreSQL provided
+# externally. Install:
+#
+#   helm install pr-reviewer deploy/charts/pr-reviewer \
+#     -f deploy/charts/pr-reviewer/examples/values-controller-only.yaml
+#
+# Prerequisite Secrets (in the release namespace):
+#   pr-reviewer-instance-config  key instance-config.yaml  (see examples/README.md)
+#   pr-reviewer-control-plane    key dsn                   (postgres://...)
+#   forgejo-token                key token
+---
+controller:
+  # The instance config comes from an existing Secret (full schema:
+  # docs/operator-config-and-adoption.md).
+  instanceConfigExistingSecret:
+    name: pr-reviewer-instance-config
+    key: instance-config.yaml
+
+  # External PostgreSQL — never deployed by this chart.
+  controlPlaneUrlExistingSecret:
+    name: pr-reviewer-control-plane
+    key: dsn
+
+  webhook:
+    enabled: true
+    port: 8080
+    existingSecret:
+      name: forgejo-webhook-secret
+      key: webhook-secret
+
+  admin:
+    enabled: true
+    port: 8081
+    existingSecret:
+      name: pr-reviewer-admin
+      key: token
+
+  # Poll the listed repository at the chart's default 15-minute interval,
+  # even with webhook disabled. No explicit enable/interval setting required.
+  reconcile:
+    repos:
+      - example-org/example-repo
+
+  forgeAuth:
+    platform: forgejo
+    forgejo:
+      existingSecret:
+        name: forgejo-token
+        key: token
+
+  credentials:
+    model-key:
+      existingSecret:
+        name: model-credentials
+        key: model-key
+
+  # No controller image needed: the chart defaults to
+  # ghcr.io/misospace/pr-reviewer-controller with its own appVersion tag
+  # (#1762). Documented overrides — mirror/private registry, alternate tag,
+  # or the exact-byte digest pin (from the image-publish run summary):
+  #
+  #   controllers:
+  #     main:
+  #       containers:
+  #         main:
+  #           image:
+  #             repository: registry.internal.example/pr-reviewer-controller
+  #             digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+  service:
+    webhook:
+      enabled: true
+
+workerExecutor:
+  mode: disabled

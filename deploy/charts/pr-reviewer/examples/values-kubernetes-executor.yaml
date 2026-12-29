@@ -1,0 +1,151 @@
+# Kubernetes-executor example: a GitHub App instance whose reviews run as
+# ephemeral Jobs in the release namespace, with chart-created shared PVCs
+# carrying the run/workspace state between controller and workers (#1767).
+# Install into the namespace the instance config names:
+#
+#   helm install pr-reviewer deploy/charts/pr-reviewer \
+#     -n pr-reviewer \
+#     -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+#
+# Prerequisites (see examples/README.md for the manifests): GitHub App
+# credential Secret, PostgreSQL DSN Secret, model credential Secret.
+---
+controller:
+  # Inline instance config (rendered into a chart-managed Secret). This
+  # is a trimmed example — the full schema lives in
+  # docs/operator-config-and-adoption.md. The kubernetes executor
+  # profile's per-profile facts (namespace, service account) match
+  # workerExecutor provisioning; image, resources, and TTL inherit chart
+  # defaults. The profile omits volumes, so the controller injects the
+  # chart-derived standard shared mappings automatically; each claim is
+  # mounted at the SAME absolute path in controller and worker pods.
+  # Explicit volumes remain the advanced override, and the chart refuses
+  # a declared derived claim mounted anywhere other than its derived
+  # controller.paths root (single source).
+  instanceConfig: |-
+    version: 1
+    unknown-profile-policy: reject
+    forges:
+      - name: github
+        kind: github
+        endpoint: https://api.github.com
+        credential: github-app
+    model-profiles:
+      - name: primary
+        endpoint: https://model-endpoint.example.com/v1
+        api-format: openai
+        credential: model-key
+        model: <model-id>
+    default-model-profile: primary
+    executor-profiles:
+      - name: k8s-jobs
+        kind: kubernetes
+        max-reviews: 4
+        kubernetes:
+          args: []
+          namespace: pr-reviewer
+          service-account: pr-reviewer-worker
+    default-executor-profile: k8s-jobs
+    evidence-profiles:
+      - name: default
+        providers-file: /config/evidence-providers.json
+    default-evidence-profile: default
+    namespace-policies: []
+    adoption:
+      mode: opt_in
+
+  controlPlaneUrlExistingSecret:
+    name: pr-reviewer-control-plane
+    key: dsn
+
+  webhook:
+    enabled: true
+    port: 8080
+    existingSecret:
+      name: github-webhook-secret
+      key: webhook-secret
+
+  forgeAuth:
+    platform: github
+    github:
+      appId: "123456"
+      appPrivateKeyExistingSecret:
+        name: github-app-private-key
+        key: private-key.pem
+
+  credentials:
+    model-key:
+      existingSecret:
+        name: model-credentials
+        key: model-key
+
+  # No controller image needed: the chart defaults to
+  # ghcr.io/misospace/pr-reviewer-controller with its own appVersion tag
+  # (#1762). Documented overrides — mirror/private registry, alternate tag,
+  # or the exact-byte digest pin (from the image-publish run summary):
+  #
+  #   controllers:
+  #     main:
+  #       containers:
+  #         main:
+  #           image:
+  #             repository: registry.internal.example/pr-reviewer-controller
+  #             digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+  service:
+    webhook:
+      enabled: true
+
+  # Standard shared storage, declared once (#1767): the chart renders
+  # these chart-created claims (pr-reviewer-runs,
+  # pr-reviewer-workspace-cache, and pr-reviewer-durable-state for
+  # release name `pr-reviewer`) and derives the worker-side references.
+  # 20Gi matches the claims the
+  # pre-#1767 example provisioned, so adopting this shape keeps the
+  # existing pr-reviewer-runs PVC; pin durable-state with
+  # forceRename: pr-reviewer to keep that claim too (see the chart
+  # README's upgrade section). For operator-provided claims, set
+  # existingClaim here instead and keep the size/storageClass unset.
+  persistence:
+    runs:
+      size: 20Gi
+    workspace-cache:
+      size: 20Gi
+
+# On Cilium kube-proxy-replacement clusters, also allow the Kubernetes
+# API on TCP 6443 — the base 443 egress rule does not match there, and
+# Job creation plus the credential sweep fail silently (#1714):
+#
+#   networkPolicy:
+#     enabled: true
+#     additionalEgress:
+#       - to:
+#           - ipBlock:
+#               cidr: 10.69.1.20/29 # your control-plane/node subnet
+#         ports:
+#           - protocol: TCP
+#             port: 6443
+workerExecutor:
+  mode: kubernetes
+  # Standard shared claims render in the release namespace, so the guard
+  # requires this namespace to equal it; an all-existingClaim posture
+  # (for example a dedicated worker namespace provisioning its own
+  # claims) is exempt, though the chart-created durable-state PVC still
+  # renders in the release namespace.
+  namespace: ""
+  serviceAccount:
+    create: true
+    name: pr-reviewer-worker
+  # Image defaults to the upstream published worker image with the tag
+  # following Chart.appVersion; pin exact bytes here if you build your
+  # own worker:
+  # image:
+  #   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # Extra worker pod labels (Job, pod template, per-run Secret); the render
+  # guard refuses reserved keys and invalid grammar:
+  # podLabels:
+  #   team: platform
+  # No volumeClaims: the standard shared claims derive from
+  # controller.persistence (chart-created here; for release name
+  # `pr-reviewer` they render as pr-reviewer-runs and
+  # pr-reviewer-workspace-cache). Add only non-standard claims here.

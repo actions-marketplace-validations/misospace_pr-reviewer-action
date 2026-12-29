@@ -1,0 +1,34 @@
+# mise configuration — reproducible Node development bootstrap (#1108).
+#
+# Deliberately plain TOML: no template interpolation, no hooks, no env
+# block. mise only demands `mise trust` for configs that interpolate or
+# read env, so this config is trusted implicitly and `mise run` just works.
+# There is deliberately no `postinstall`/`lefthook` hook here either:
+# installing git hooks is out of scope for bootstrap.
+#
+# The Node pin below is the single source of truth for the development and CI
+# toolchain. It tracks CI (`node-version: '26'` in .github/workflows/ci.yaml)
+# and the `@types/node` major in package.json, so the type definitions
+# describe the interpreter every suite actually runs on. The shipped action
+# still declares `runs.using: node24` (action.yml): the Actions runner has no
+# node26 selector yet (actions/runner only understands node20/node24), so the
+# declared runtime deliberately lags this pin until runner support lands; the
+# Node-24 runtime floor is verified by CI's validate-runtime-floor job.
+# tests/test_dev_bootstrap_contract.sh fails when the pin, CI, and the
+# @types/node major drift apart or the pin falls below the declared runtime.
+min_version = "2026.10.13"
+
+[tools]
+node = "26.15.1"
+
+[tasks.bootstrap]
+description = "Idempotent setup: verify the locked toolchain, then install dependencies (runs no tests, formatters, or generators)"
+run = "scripts/bootstrap.sh setup"
+
+[tasks.check]
+description = "Fast static validation of the v3 TypeScript runtime"
+run = "npm run typecheck"
+
+[tasks.test]
+description = "Authoritative Node suite: builds dist/ and runs node --test"
+run = "npm test"

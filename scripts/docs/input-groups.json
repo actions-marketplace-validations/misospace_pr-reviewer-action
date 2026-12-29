@@ -1,0 +1,191 @@
+[
+  {
+    "title": "Core",
+    "summary": "token, repo, PR targeting",
+    "inputs": [
+      "github-token",
+      "repo",
+      "pr-number"
+    ]
+  },
+  {
+    "title": "Primary model",
+    "summary": "endpoint, format, sampling, structured output",
+    "inputs": [
+      "ai-base-url",
+      "ai-api-format",
+      "ai-model",
+      "ai-api-key",
+      "ai-max-tokens",
+      "ai-temperature",
+      "ai-response-format",
+      "ai-primary-response-format",
+      "ai-fallback-response-format",
+      "ai-reasoning-effort",
+      "ai-tokens-param",
+      "anthropic-version",
+      "ai-extra-headers"
+    ]
+  },
+  {
+    "title": "Fallback & failure handling",
+    "summary": "fallback endpoint, retries, failure behavior",
+    "inputs": [
+      "ai-fallback-base-url",
+      "ai-fallback-api-format",
+      "ai-fallback-model",
+      "ai-fallback-api-key",
+      "ai-primary-retries",
+      "ai-primary-retry-delay-sec",
+      "on-model-failure"
+    ]
+  },
+  {
+    "title": "Verdicts & findings",
+    "summary": "verdict policy, inline comments, required-check validation",
+    "inputs": [
+      "verdict-policy",
+      "fail-on-request-changes",
+      "fail-on-degraded-review",
+      "inline-findings",
+      "inline-findings-max",
+      "validate-required-checks",
+      "required-check-validation-mode",
+      "review-triage",
+      "review-triage-routing-mode"
+    ]
+  },
+  {
+    "title": "Primary lane & Anthropic assertions",
+    "summary": "primary model endpoint, reasoning-effort overrides, capability assertions",
+    "inputs": [
+      "ai-primary-model",
+      "ai-primary-base-url",
+      "ai-primary-api-format",
+      "ai-primary-api-key",
+      "ai-primary-reasoning-effort",
+      "ai-fallback-reasoning-effort",
+      "ai-anthropic-effort-support",
+      "ai-fallback-anthropic-effort-support",
+      "ai-anthropic-structured-output-support",
+      "ai-fallback-anthropic-structured-output-support"
+    ]
+  },
+  {
+    "title": "Publishing",
+    "summary": "comment vs. native review, approval guardrails, cleanup",
+    "inputs": [
+      "publish-review-comment",
+      "publish-mode",
+      "allow-approve",
+      "allow-repo-policy-overrides",
+      "approve-forks",
+      "cleanup-previous-native-reviews",
+      "upstream-link-mode",
+      "comment-marker"
+    ]
+  },
+  {
+    "title": "Prompt & standards",
+    "summary": "system prompt overrides and repo-local rules",
+    "inputs": [
+      "system-prompt",
+      "system-prompt-file",
+      "system-prompt-mode",
+      "review-verbosity",
+      "standards-file",
+      "standards-file-candidates",
+      "repository-skills",
+      "repository-skill-path",
+      "upgrade-suggestions"
+    ]
+  },
+  {
+    "title": "Context & enrichment budgets",
+    "summary": "context window sizing, enrichment time limits",
+    "inputs": [
+      "context-limit-mode",
+      "model-context-tokens",
+      "primary-model-context-tokens",
+      "fallback-model-context-tokens",
+      "primary-request-shape",
+      "repo-map-context",
+      "repo-map-max-bytes",
+      "enrichment-budget-sec",
+      "allowed-source-hosts",
+      "allowed-source-hosts-mode",
+      "related-code-context",
+      "related-code-max-bytes",
+      "syntax-context",
+      "syntax-context-max-bytes",
+      "syntax-context-provider",
+      "harness-obligations",
+      "equivalent-paths",
+      "equivalent-paths-max-bytes",
+      "pr-thread-context",
+      "pr-thread-max-bytes",
+      "review-threads-context",
+      "review-threads-max-bytes"
+    ]
+  },
+  {
+    "title": "Issue/spec context",
+    "summary": "GitHub/Forgejo and optional Linear issues",
+    "inputs": [
+      "linear-api-key",
+      "linear-issue-prefixes",
+      "linear-issue-timeout-sec",
+      "linear-enable-for-forks"
+    ]
+  },
+  {
+    "title": "Tool harness",
+    "summary": "read-only model-planned evidence gathering",
+    "inputs": [
+      "tool-max-requests",
+      "primary-tool-max-requests",
+      "tool-max-rounds",
+      "tool-turn-timeout-sec",
+      "tool-loop-wall-clock-sec",
+      "tool-corpus-max-bytes",
+      "tool-max-tokens-per-turn",
+      "tool-max-response-bytes",
+      "tool-allowed-gh-api-repos",
+      "tool-request-timeout-sec",
+      "search-url",
+      "tool-max-search-results"
+    ]
+  },
+  {
+    "title": "Timeouts & streaming",
+    "summary": "request/connect timeouts, streaming toggles",
+    "inputs": [
+      "ai-request-timeout-sec",
+      "ai-connect-timeout-sec",
+      "ai-fallback-request-timeout-sec",
+      "ai-fallback-connect-timeout-sec",
+      "ai-stream",
+      "ai-fallback-stream"
+    ]
+  },
+  {
+    "title": "Review behavior & CI gating",
+    "summary": "diff skip, forced re-review, waiting for CI",
+    "inputs": [
+      "platform",
+      "forgejo-api-url",
+      "forgejo-token",
+      "forgejo-auth-method",
+      "forgejo-authorized-integration-audience",
+      "forgejo-skip-permission-preflight",
+      "skip-if-diff-unchanged",
+      "force-review",
+      "rereview-label",
+      "rereview-command",
+      "ci-status-check",
+      "ci-timeout-sec",
+      "ci-interval-sec",
+      "ci-skip-on-timeout"
+    ]
+  }
+]

@@ -13,24 +13,89 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-dist:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - name: Checkout protected main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Record release commit
+        id: head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Verify manifest version matches the requested release
+        # #915: the release stamp comes from .release-please-manifest.json, so
+        # an inputs.version that disagrees with the manifest would tag vX.Y.Z
+        # while stamping vA.B.C into every published review — fail closed.
+        env:
+          RAW_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_VERSION#v}"
+          MANIFEST=$(jq -r '."."' .release-please-manifest.json)
+          if [ "$VERSION" != "$MANIFEST" ]; then
+            echo "inputs.version ($VERSION) does not match .release-please-manifest.json ($MANIFEST)."
+            echo "Merge the release-please PR that bumps the manifest, or fix the dispatch input."
+            exit 1
+          fi
+
+      - name: Build
+        env:
+          # #915: stamp vX.Y.Z from the manifest into the release bundle.
+          PR_REVIEWER_BUILD_STAMP: release
+        run: npm ci --no-audit --no-fund && npm run build
+
+      - name: Upload dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-dist
+          path: dist/index.js
+          if-no-files-found: error
+
+  # Holds the tag-writing token but runs no npm.
   publish-release:
+    needs: build-dist
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Generate bot token
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.BOT_CLIENT_ID }}
           private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
 
-      - name: Checkout protected main
+      - name: Checkout the built commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ needs.build-dist.outputs.sha }}
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
+
+      # #1913: stop the release when a required AGPL compliance element is missing.
+      - name: Verify AGPL compliance
+        run: bash scripts/verify-agpl.sh
+
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
 
       - name: Normalize release metadata
         id: release
@@ -56,35 +121,37 @@ jobs:
             echo "prerelease=$PRERELEASE"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Create immutable version tag
+      # tag-with-dist.sh smokes the build before publishing; run it on the
+      # Node the action declares (runs.using: node24).
+      - name: Set up Node 24 for the release smoke
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      # dist/ is not committed to main: the tag points at a build commit whose
+      # parent is the released main commit. A stable release also moves the
+      # floating major tag; a pre-release never does.
+      - name: Create version tag with dist
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SHA: ${{ steps.release.outputs.sha }}
           TAG: ${{ steps.release.outputs.tag }}
+          MAJOR_TAG: ${{ steps.release.outputs.major_tag }}
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
         run: |
           set -euo pipefail
-          if EXISTING_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null); then
-            if [ "$EXISTING_SHA" != "$SHA" ]; then
+          if EXISTING_SHA=$(node dist/index.js forge tag-ref-sha --repo "$GITHUB_REPOSITORY" --tag "$TAG" 2>/dev/null); then
+            PARENT=$(node dist/index.js forge commit-parent-sha --repo "$GITHUB_REPOSITORY" --sha "$EXISTING_SHA")
+            if [ "$EXISTING_SHA" != "$SHA" ] && [ "$PARENT" != "$SHA" ]; then
               echo "Tag $TAG already points to $EXISTING_SHA"
               exit 1
             fi
-          else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
           fi
+          [ "$PRERELEASE" = "true" ] && MAJOR_TAG=""
+          DIST_COMMIT="$(scripts/release/tag-with-dist.sh "$SHA" "$TAG" "$MAJOR_TAG" | tail -n 1)"
+          # #1910: record the exact source revision the published tags were built from.
+          echo "::notice::Release ${TAG} was built from source SHA ${SHA}; ${TAG} points at dist commit ${DIST_COMMIT}."
 
-      - name: Advance floating major tag
-        if: steps.release.outputs.prerelease == 'false'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          MAJOR_TAG: ${{ steps.release.outputs.major_tag }}
-          SHA: ${{ steps.release.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$MAJOR_TAG" >/dev/null 2>&1; then
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$MAJOR_TAG" -f sha="$SHA" -F force=true >/dev/null
-          else
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$MAJOR_TAG" -f sha="$SHA" >/dev/null
-          fi
 
       - name: Create GitHub release
         env:
@@ -93,10 +160,10 @@ jobs:
           PRERELEASE: ${{ steps.release.outputs.prerelease }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if node dist/index.js forge release-exists --repo "$GITHUB_REPOSITORY" --tag "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists"
           else
             EXTRA_ARGS=()
             [ "$PRERELEASE" = "true" ] && EXTRA_ARGS+=(--prerelease)
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes "${EXTRA_ARGS[@]}"
+            node dist/index.js forge release-create --repo "$GITHUB_REPOSITORY" --tag "$TAG" --title "$TAG" --generate-notes "${EXTRA_ARGS[@]}"
           fi

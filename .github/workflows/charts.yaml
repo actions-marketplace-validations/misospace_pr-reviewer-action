@@ -1,0 +1,1513 @@
+name: Charts
+
+# Structural gates for the #738 self-hosted packaging: the Helm chart in
+# deploy/charts/pr-reviewer renders, lints, and its rendered output is
+# kubeconform-clean for both example postures. dist/ is never committed,
+# so this job builds nothing — it validates the chart contract only.
+on:
+  pull_request:
+    paths:
+      - "deploy/**"
+      - ".github/workflows/charts.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-charts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Helm
+        # #1971: pin the CLI to the exact version publish-chart.yaml uses so
+        # chart validation runs a reproducible Helm; the #1971 guard keeps every
+        # setup-helm step across both chart workflows on one exact version.
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+
+      - name: Build chart dependencies
+        # Chart.lock and vendored charts/ are deliberately not committed
+        # (see the chart README); CI resolves the pinned dependency.
+        run: helm dependency build deploy/charts/pr-reviewer
+
+      - name: Lint (controller-only example)
+        run: helm lint --namespace pr-reviewer deploy/charts/pr-reviewer -f deploy/charts/pr-reviewer/examples/values-controller-only.yaml
+
+      - name: Lint (kubernetes-executor example)
+        run: helm lint --namespace pr-reviewer deploy/charts/pr-reviewer -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+
+      - name: Render (controller-only example)
+        run: |
+          set -euo pipefail
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-controller-only.yaml \
+            > /var/tmp/render-controller-only.yaml
+          # Structural assertions: the hardened defaults must actually render.
+          grep -q "kind: Deployment" /var/tmp/render-controller-only.yaml
+          grep -q "runAsNonRoot: true" /var/tmp/render-controller-only.yaml
+          grep -q "readOnlyRootFilesystem: true" /var/tmp/render-controller-only.yaml
+          grep -q "drop:" /var/tmp/render-controller-only.yaml
+          grep -q -- "- ALL" /var/tmp/render-controller-only.yaml
+          grep -q "type: RuntimeDefault" /var/tmp/render-controller-only.yaml
+          grep -q "automountServiceAccountToken: false" /var/tmp/render-controller-only.yaml
+          if grep -q 'name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-controller-only.yaml; then
+            echo "Kubernetes deployment defaults must be absent outside Kubernetes mode" >&2
+            exit 1
+          fi
+          if grep -q 'name: PR_REVIEWER_KUBERNETES_SHARED_VOLUMES' /var/tmp/render-controller-only.yaml; then
+            echo "shared volume mappings must be absent outside Kubernetes mode" >&2
+            exit 1
+          fi
+          # #1712: controller-only mode keeps the default-deny token posture
+          # on the controller Deployment itself.
+          if awk '/^kind: Deployment$/,0' /var/tmp/render-controller-only.yaml | grep "automountServiceAccountToken: true" > /dev/null; then
+            echo "controller Deployment must keep automountServiceAccountToken: false in controller-only mode" >&2
+            exit 1
+          fi
+          # #1737: controller-only installs hit the same fresh-claim refusal
+          # (fsGroup 0775 root, or uid 0 on a bare claim), so fix-roots must
+          # render here too — with the controller-only shape: mode 0750 (no
+          # setgid, since no second uid writes below these roots), owner uid
+          # 1000, group 65532.
+          awk '/^kind: Deployment$/,0' /var/tmp/render-controller-only.yaml | grep "name: fix-roots" > /dev/null
+          awk '/^kind: Deployment$/,0' /var/tmp/render-controller-only.yaml \
+            | tr '\n' ' ' | tr -s ' ' | grep -E 'chown 1000:65532 .* && chmod 0750 ' > /dev/null
+          if awk '/^kind: Deployment$/,0' /var/tmp/render-controller-only.yaml \
+            | tr '\n' ' ' | tr -s ' ' | grep -E 'chmod 2750 ' > /dev/null; then
+            echo "controller-only fix-roots must not carry the Kubernetes-mode setgid root shape" >&2
+            exit 1
+          fi
+          # The fix targets must be mounted on the init container through
+          # persistence globalMounts, exactly as in the Kubernetes mode.
+          awk '/initContainers:/,/containers:/' /var/tmp/render-controller-only.yaml \
+            > /var/tmp/render-controller-only-init-section.yaml
+          grep -A1 'mountPath: /var/lib/pr-reviewer/runs' /var/tmp/render-controller-only-init-section.yaml | grep 'name: runs' > /dev/null
+          grep -A1 'mountPath: /var/lib/pr-reviewer/cache' /var/tmp/render-controller-only-init-section.yaml | grep 'name: workspace-cache' > /dev/null
+          # #1767: controller-only defaults render three chart-created PVCs,
+          # so the count-based resolution keeps the <fullname>-durable-state
+          # name the pre-#1767 chart rendered for this exact topology.
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: pr-reviewer-durable-state\n") {found=1} END{exit !found}' /var/tmp/render-controller-only.yaml
+          # Policies are opt-in; verify default renders none, opt-in renders one.
+          if grep -q '^kind: NetworkPolicy$' /var/tmp/render-controller-only.yaml; then
+            echo "unexpected default NetworkPolicy in controller-only chart" >&2
+            exit 1
+          fi
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-controller-only.yaml \
+            --set networkPolicy.enabled=true > /var/tmp/render-controller-only-netpol.yaml
+          [ "$(grep -c '^kind: NetworkPolicy$' /var/tmp/render-controller-only-netpol.yaml)" -eq 1 ]
+          # #1621: the operations dashboard stays OFF by default — the flag
+          # is genuinely absent, never emitted as an empty value.
+          if grep -q "PR_REVIEWER_ADMIN_DASHBOARD" /var/tmp/render-controller-only.yaml; then
+            echo "PR_REVIEWER_ADMIN_DASHBOARD must stay unset with default values" >&2
+            exit 1
+          fi
+
+      - name: Render (#1762 controller image defaults to the release coordinate)
+        run: |
+          set -euo pipefail
+          app_version="$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2; exit}' deploy/charts/pr-reviewer/Chart.yaml)"
+          example=deploy/charts/pr-reviewer/examples/values-controller-only.yaml
+          # Zero image configuration: the example sets no controller image
+          # at all, so the main container AND the chart-owned fix-roots
+          # init container both render the canonical upstream repository
+          # at the chart's own appVersion (the release coordinate).
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" > /var/tmp/render-zero-image.yaml
+          image_count="$(grep -c "image: ghcr.io/misospace/pr-reviewer-controller:$app_version$" /var/tmp/render-zero-image.yaml || true)"
+          if [ "$image_count" -ne 2 ]; then
+            echo "::error::expected 2 renders of ghcr.io/misospace/pr-reviewer-controller:$app_version (main + fix-roots); found $image_count" >&2
+            exit 1
+          fi
+          if grep -E 'image: ghcr.io/misospace/pr-reviewer-controller:(latest|v?[0-9]+)$' /var/tmp/render-zero-image.yaml; then
+            echo "::error::controller image default must be the exact release coordinate, never latest or a floating major" >&2
+            exit 1
+          fi
+          # Explicit override precedence: an operator repository wins and
+          # the appVersion tag default still resolves; an explicit tag
+          # wins outright; a digest ALONE is a complete pin (rendered
+          # repository@digest, no restated tag required).
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --set controller.controllers.main.containers.main.image.repository=registry.internal.example/pr-reviewer-controller \
+            > /var/tmp/render-image-mirror.yaml
+          grep -q "image: registry.internal.example/pr-reviewer-controller:$app_version$" /var/tmp/render-image-mirror.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --set controller.controllers.main.containers.main.image.tag=1.2.3 \
+            > /var/tmp/render-image-tag.yaml
+          grep -q "image: ghcr.io/misospace/pr-reviewer-controller:1.2.3$" /var/tmp/render-image-tag.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --set-string controller.controllers.main.containers.main.image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            > /var/tmp/render-image-digest.yaml
+          grep -q "image: ghcr.io/misospace/pr-reviewer-controller@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$" /var/tmp/render-image-digest.yaml
+          if grep -q 'image: ghcr.io/misospace/pr-reviewer-controller:' /var/tmp/render-image-digest.yaml; then
+            echo "::error::a digest-only pin must render repository@digest without a forced tag" >&2
+            exit 1
+          fi
+          # Fail-closed side: explicitly blanking the canonical repository
+          # still refuses the render (the common library's own image
+          # validation), so removing the chart-level required failure did
+          # not open a hole for invalid input.
+          if helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --set controller.controllers.main.containers.main.image.repository= >/dev/null 2>&1; then
+            echo "::error::an explicitly emptied controller image repository must still refuse the render" >&2
+            exit 1
+          fi
+
+      - name: Render (dashboard knob #1621)
+        run: |
+          set -euo pipefail
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-controller-only.yaml \
+            --set controller.admin.dashboard=true \
+            > /var/tmp/render-dashboard-on.yaml
+          # The knob renders the exact ON spelling the controller accepts.
+          grep -A1 -- "- name: PR_REVIEWER_ADMIN_DASHBOARD" /var/tmp/render-dashboard-on.yaml \
+            | grep 'value: "true"' > /dev/null
+          # Fail closed: the knob without the admin listener refuses the
+          # render instead of silently dropping the setting.
+          if helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-controller-only.yaml \
+            --set controller.admin.enabled=false \
+            --set controller.admin.dashboard=true >/dev/null 2>&1; then
+            echo "controller.admin.dashboard without controller.admin.enabled must refuse the render" >&2
+            exit 1
+          fi
+
+      - name: Render (admin OIDC auth #1770)
+        run: |
+          set -euo pipefail
+          oidc_example=deploy/charts/pr-reviewer/examples/values-admin-oidc.yaml
+          helm lint deploy/charts/pr-reviewer -f "$oidc_example"
+          helm template pr-reviewer deploy/charts/pr-reviewer -f "$oidc_example" \
+            > /var/tmp/render-admin-oidc.yaml
+          # OIDC mode renders the mode, issuer, client id, redirect base,
+          # the allowlist env, and the chart-computed session TTL. The env
+          # list round-trips through a YAML parse before re-serialization,
+          # so plain strings render unquoted (only bool/numeric-looking
+          # values carry quotes).
+          grep -A1 -- "- name: PR_REVIEWER_ADMIN_AUTH_MODE" /var/tmp/render-admin-oidc.yaml | grep 'value: oidc$' > /dev/null
+          grep -q 'name: PR_REVIEWER_ADMIN_OIDC_ISSUER' /var/tmp/render-admin-oidc.yaml
+          grep -q 'name: PR_REVIEWER_ADMIN_OIDC_CLIENT_ID' /var/tmp/render-admin-oidc.yaml
+          grep -q 'name: PR_REVIEWER_ADMIN_OIDC_REDIRECT_BASE' /var/tmp/render-admin-oidc.yaml
+          grep -A1 'name: PR_REVIEWER_ADMIN_OIDC_ALLOWED_EMAILS' /var/tmp/render-admin-oidc.yaml | grep 'operator@example.test' > /dev/null
+          grep -A1 'name: PR_REVIEWER_ADMIN_OIDC_SESSION_TTL_MS' /var/tmp/render-admin-oidc.yaml | grep 'value: "28800000"' > /dev/null
+          # The client secret travels only through a secretKeyRef naming the
+          # operator-provided existing secret, never inline.
+          grep -A3 'name: PR_REVIEWER_ADMIN_OIDC_CLIENT_SECRET' /var/tmp/render-admin-oidc.yaml | grep 'secretKeyRef:' > /dev/null
+          grep -A4 'name: PR_REVIEWER_ADMIN_OIDC_CLIENT_SECRET' /var/tmp/render-admin-oidc.yaml | grep 'name: oidc-client' > /dev/null
+          grep -A4 'name: PR_REVIEWER_ADMIN_OIDC_CLIENT_SECRET' /var/tmp/render-admin-oidc.yaml | grep 'key: client-secret' > /dev/null
+          # The example sets no break-glass token: the bearer env must stay
+          # absent rather than render an empty value.
+          if grep -q 'name: PR_REVIEWER_ADMIN_TOKEN' /var/tmp/render-admin-oidc.yaml; then
+            echo "PR_REVIEWER_ADMIN_TOKEN must stay unset when no break-glass token is configured" >&2
+            exit 1
+          fi
+          # Fail closed: OIDC mode without any allowlist, without client
+          # secret material, with BOTH secret shapes, or without the
+          # dashboard refuses the render.
+          for args in \
+            '--set-json controller.admin.auth.oidc.allowedEmails=[]' \
+            '--set controller.admin.auth.oidc.existingSecret.name=' \
+            '--set controller.admin.auth.oidc.clientSecret=inline-secret' \
+            '--set controller.admin.dashboard=false'; do
+            # Each case is a single flag string; split it into argv
+            # deliberately (shellcheck SC2086).
+            read -r -a argv <<< "$args"
+            if helm template pr-reviewer deploy/charts/pr-reviewer -f "$oidc_example" "${argv[@]}" >/dev/null 2>&1; then
+              echo "OIDC render must refuse: $args" >&2
+              exit 1
+            fi
+          done
+          # Break-glass: a token alongside OIDC mode renders the bearer env.
+          helm template pr-reviewer deploy/charts/pr-reviewer -f "$oidc_example" \
+            --set controller.admin.token=break-glass > /var/tmp/render-admin-oidc-token.yaml
+          grep -q 'name: PR_REVIEWER_ADMIN_TOKEN' /var/tmp/render-admin-oidc-token.yaml
+
+      - name: Render (polling first, optional webhook)
+        run: |
+          set -euo pipefail
+          example=deploy/charts/pr-reviewer/examples/values-controller-only.yaml
+          github_example=deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+          # The Forgejo example supplies trusted repo targets but no opt-in:
+          # it must poll every 15m by default.
+          grep -A1 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-controller-only.yaml | grep 'value: "900000"' > /dev/null
+          grep -A1 'name: PR_REVIEWER_RECONCILE_REPOS' /var/tmp/render-controller-only.yaml | grep 'value: example-org/example-repo' > /dev/null
+          # No configured targets => no polling, not a chart failure.
+          helm template pr-reviewer deploy/charts/pr-reviewer -f "$example" \
+            --set-json 'controller.reconcile.repos=[]' > /var/tmp/render-no-targets.yaml
+          if grep -q 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-no-targets.yaml; then
+            echo "reconcile env must be absent without trusted repository targets" >&2
+            exit 1
+          fi
+          # Polling works without a webhook listener or its secret.
+          helm template pr-reviewer deploy/charts/pr-reviewer -f "$example" \
+            --set controller.webhook.enabled=false > /var/tmp/render-poll-only.yaml
+          grep -A1 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-poll-only.yaml | grep 'value: "900000"' > /dev/null
+          if grep -q 'name: PR_REVIEWER_WEBHOOK_PORT' /var/tmp/render-poll-only.yaml; then
+            echo "webhook must be optional when reconciliation is configured" >&2
+            exit 1
+          fi
+          # Custom interval and explicit opt-out.
+          helm template pr-reviewer deploy/charts/pr-reviewer -f "$example" \
+            --set controller.reconcile.intervalMs=60000 > /var/tmp/render-poll-override.yaml
+          grep -A1 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-poll-override.yaml | grep 'value: "60000"' > /dev/null
+          helm template pr-reviewer deploy/charts/pr-reviewer -f "$example" \
+            --set controller.reconcile.enabled=false > /var/tmp/render-no-poll.yaml
+          if grep -q 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-no-poll.yaml; then
+            echo "explicitly disabled reconciliation still rendered" >&2
+            exit 1
+          fi
+          # A configured GitHub target must carry an exact App installation ID.
+          if helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f "$github_example" \
+            --set 'controller.reconcile.repos[0]=owner/name' >/dev/null 2>&1; then
+            echo "GitHub polling must require a pinned installation identity" >&2
+            exit 1
+          fi
+          helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f "$github_example" \
+            --set 'controller.reconcile.repos[0]=owner/name' \
+            --set-string controller.reconcile.githubInstallationId=4242 \
+            --set controller.webhook.enabled=false > /var/tmp/render-github-poll.yaml
+          grep -A1 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-github-poll.yaml | grep 'value: "900000"' > /dev/null
+          grep -A1 'name: PR_REVIEWER_GITHUB_APP_INSTALLATION_ID' /var/tmp/render-github-poll.yaml | grep 'value: "4242"' > /dev/null
+          # #1723: the App installation identity is ALSO the webhook
+          # intake's fallback for a delivery that omitted `installation.id`,
+          # so a configured id is emitted with polling explicitly disabled.
+          # The poll env must stay absent in that render.
+          helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f "$github_example" \
+            --set controller.reconcile.enabled=false \
+            --set-string controller.reconcile.githubInstallationId=4242 \
+            > /var/tmp/render-github-no-poll.yaml
+          if grep -q 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-github-no-poll.yaml; then
+            echo "reconcile interval rendered with polling disabled" >&2
+            exit 1
+          fi
+          if grep -q 'name: PR_REVIEWER_RECONCILE_REPOS' /var/tmp/render-github-no-poll.yaml; then
+            echo "reconcile repos rendered with polling disabled" >&2
+            exit 1
+          fi
+          # Direct file read (no producer|grep -q pipeline under pipefail).
+          awk '
+            /- name: PR_REVIEWER_GITHUB_APP_INSTALLATION_ID/ {
+              getline
+              if ($0 ~ /value: "4242"/) found = 1
+            }
+            END { exit found ? 0 : 1 }
+          ' /var/tmp/render-github-no-poll.yaml
+
+      - name: Render (kubernetes-executor example)
+        run: |
+          set -euo pipefail
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            > /var/tmp/render-kubernetes-executor.yaml
+          # Chart-owned worker deployment defaults: image follows the
+          # release coordinate, and the bounded JSON reaches controller startup.
+          app_version="$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2; exit}' deploy/charts/pr-reviewer/Chart.yaml)"
+          grep -q 'name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-kubernetes-executor.yaml
+          grep -q "ghcr.io/misospace/pr-reviewer-worker:$app_version" /var/tmp/render-kubernetes-executor.yaml
+          # Both digest renders pin --namespace: without it helm renders in
+          # "default", and the #1767 namespace guard refuses the standard
+          # example (its inline config names the pr-reviewer release
+          # namespace), so the pin would fail for the wrong reason.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set-string workerExecutor.image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            > /var/tmp/render-kubernetes-executor-digest.yaml
+          grep -q "ghcr.io/misospace/pr-reviewer-worker:$app_version@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" /var/tmp/render-kubernetes-executor-digest.yaml
+          if helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set-string workerExecutor.image.digest=sha256:INVALID >/dev/null 2>&1; then
+            echo "invalid worker image digest must fail chart rendering" >&2
+            exit 1
+          fi
+          # Worker-executor provisioning: namespace-scoped RBAC over jobs
+          # ONLY (no cluster roles), the worker SA, and the shared claims.
+          grep -q "kind: Role$" /var/tmp/render-kubernetes-executor.yaml
+          if grep -q "kind: ClusterRole" /var/tmp/render-kubernetes-executor.yaml; then
+            echo "forbidden kind: ClusterRole found in rendered output" >&2
+            exit 1
+          fi
+          grep -q 'resources: \["jobs"\]' /var/tmp/render-kubernetes-executor.yaml
+          grep -q "verbs: \[\"create\", \"get\", \"list\", \"delete\"\]" /var/tmp/render-kubernetes-executor.yaml
+          grep -q "automountServiceAccountToken: false" /var/tmp/render-kubernetes-executor.yaml
+          # #1712: the Kubernetes executor's controller pod must project its
+          # service-account token (bjw-s common 5.x reads pod-level
+          # overrides from controllers.<name>.pod — the v1 `podOptions`
+          # key is silently ignored, leaving the default-deny false).
+          awk '/^kind: Deployment$/,0' /var/tmp/render-kubernetes-executor.yaml | grep "automountServiceAccountToken: true" > /dev/null
+          # #1767: the standard shared storage is declared once under
+          # controller.persistence and renders exactly three chart-created
+          # PVCs (durable-state, runs, workspace-cache) from the
+          # controller component; worker-rbac renders no PVC at all.
+          [ "$(grep -c '^kind: PersistentVolumeClaim$' /var/tmp/render-kubernetes-executor.yaml)" -eq 3 ]
+          grep -q 'name: pr-reviewer-runs$' /var/tmp/render-kubernetes-executor.yaml
+          grep -q 'name: pr-reviewer-workspace-cache$' /var/tmp/render-kubernetes-executor.yaml
+          # #1767: the chart resolves chart-created claim names with the
+          # common library's own count-based rule, so the three-claim
+          # standard topology renders <fullname>-<key> for every claim —
+          # exactly the name the pre-#1767 chart rendered for this
+          # topology, and the durable-state claim is retained across
+          # uninstalls.
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: pr-reviewer-durable-state\n") {found=1} END{exit !found}' /var/tmp/render-kubernetes-executor.yaml
+          grep -q 'helm.sh/resource-policy: keep' /var/tmp/render-kubernetes-executor.yaml
+          if ! awk '/^# Source: pr-reviewer\/templates\/worker-rbac.yaml/{inrbac=1; next} /^# Source:/{inrbac=0} inrbac && /^kind: PersistentVolumeClaim$/{bad=1} END{exit bad?1:0}' /var/tmp/render-kubernetes-executor.yaml; then
+            echo "worker-rbac must not render PVCs in the standard topology" >&2
+            exit 1
+          fi
+          awk '/^kind: Deployment$/,0' /var/tmp/render-kubernetes-executor.yaml | grep 'claimName: pr-reviewer-runs' > /dev/null
+          awk '/^kind: Deployment$/,0' /var/tmp/render-kubernetes-executor.yaml | grep 'claimName: pr-reviewer-workspace-cache' > /dev/null
+          # #1767: chart-derived {claim,controllerRoot} mappings reach the controller;
+          # the example profile omits raw volumes, so runtime inheritance owns them.
+          grep -A1 -- '- name: PR_REVIEWER_KUBERNETES_SHARED_VOLUMES' /var/tmp/render-kubernetes-executor.yaml \
+            | grep 'value:.*pr-reviewer-runs.*controllerRoot.*\/var\/lib\/pr-reviewer\/runs.*pr-reviewer-workspace-cache' > /dev/null
+          if grep -q 'controllerRoot.*durable-state' /var/tmp/render-kubernetes-executor.yaml; then
+            echo "durable-state must not be exposed as worker shared volume" >&2
+            exit 1
+          fi
+          if grep -q 'volumes:' deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml; then
+            echo "standard Kubernetes example must inherit shared volumes, not declare them" >&2
+            exit 1
+          fi
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.persistence.runs.existingClaim=operator-runs \
+            > /var/tmp/render-kubernetes-existing-claim.yaml
+          [ "$(grep -c '^kind: PersistentVolumeClaim$' /var/tmp/render-kubernetes-existing-claim.yaml)" -eq 2 ]
+          awk '/^kind: Deployment$/,0' /var/tmp/render-kubernetes-existing-claim.yaml | grep 'claimName: operator-runs' > /dev/null
+          if grep -q 'name: pr-reviewer-runs$' /var/tmp/render-kubernetes-existing-claim.yaml; then
+            echo "existing standard claim must not render a pr-reviewer-runs PVC" >&2
+            exit 1
+          fi
+          # #1767 upgrade continuity, both count postures: the chart
+          # resolves chart-created claim names with the same count rule the
+          # pre-#1767 chart named claims from, so an upgrade that keeps the
+          # storage topology keeps every claim name. The documented
+          # pre-#1767 example posture (both standard claims
+          # operator-provided, durable-state the only chart-created PVC)
+          # rendered the claim as the bare fullname and must keep doing so,
+          # with the retain annotation it gains.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.persistence.runs.existingClaim=pr-reviewer-runs \
+            --set controller.persistence.workspace-cache.existingClaim=pr-reviewer-workspace \
+            > /var/tmp/render-legacy-single-pvc.yaml
+          [ "$(grep -c '^kind: PersistentVolumeClaim$' /var/tmp/render-legacy-single-pvc.yaml)" -eq 1 ]
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: pr-reviewer\n") && index($0,"helm.sh/resource-policy: keep") {found=1} END{exit !found}' /var/tmp/render-legacy-single-pvc.yaml
+          if grep -q 'name: pr-reviewer-durable-state$' /var/tmp/render-legacy-single-pvc.yaml; then
+            echo "the legacy single-chart-created-PVC posture must keep the bare-fullname durable-state claim" >&2
+            exit 1
+          fi
+          # The chart-created shared-claims topology (the standard example)
+          # must keep the <fullname>-durable-state name the pre-#1767 chart
+          # rendered for it — asserted above — and the documented adoption
+          # path (old single-PVC posture moving to chart-created claims)
+          # keeps the old claim with an explicit operator forceRename pin.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.persistence.durable-state.forceRename=pr-reviewer \
+            > /var/tmp/render-durable-state-adoption-pin.yaml
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: pr-reviewer\n") && index($0,"helm.sh/resource-policy: keep") {found=1} END{exit !found}' /var/tmp/render-durable-state-adoption-pin.yaml
+          # The naming reproduction extends to the entry-level renames and
+          # the fullname overrides the pre-#1767 library naming read: an
+          # install using any of them keeps its claim names across the
+          # upgrade (rendered against the legacy single-PVC posture, where
+          # the bare-resolution path applies).
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.persistence.runs.existingClaim=pr-reviewer-runs \
+            --set controller.persistence.workspace-cache.existingClaim=pr-reviewer-workspace \
+            --set controller.persistence.durable-state.prefix=alt- \
+            > /var/tmp/render-naming-prefix.yaml
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: alt--pr-reviewer\n") {found=1} END{exit !found}' /var/tmp/render-naming-prefix.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.persistence.runs.existingClaim=pr-reviewer-runs \
+            --set controller.persistence.workspace-cache.existingClaim=pr-reviewer-workspace \
+            --set controller.persistence.durable-state.suffix=-old \
+            > /var/tmp/render-naming-suffix.yaml
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: pr-reviewer--old\n") {found=1} END{exit !found}' /var/tmp/render-naming-suffix.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.persistence.runs.existingClaim=pr-reviewer-runs \
+            --set controller.persistence.workspace-cache.existingClaim=pr-reviewer-workspace \
+            --set global.fullnameOverride=renamed-release \
+            > /var/tmp/render-naming-override.yaml
+          awk 'BEGIN{RS="---"} index($0,"kind: PersistentVolumeClaim") && index($0,"\n  name: renamed-release\n") {found=1} END{exit !found}' /var/tmp/render-naming-override.yaml
+          # Relocation stays single-source, but the single source now spans
+          # the operator's inline config too: relocating the chart side
+          # renders only when the instance config's repetition agrees. The
+          # relocated config renames the runs controller-root to match.
+          sed 's|controller-root: /var/lib/pr-reviewer/runs|controller-root: /data/runs|' \
+            deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            > /var/tmp/values-relocated-runs.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f /var/tmp/values-relocated-runs.yaml \
+            --namespace pr-reviewer \
+            --set controller.paths.runsRoot=/data/runs > /var/tmp/render-relocated-runs.yaml
+          grep -A1 'name: PR_REVIEWER_RUNS_ROOT' /var/tmp/render-relocated-runs.yaml | grep 'value: /data/runs' > /dev/null
+          awk '/initContainers:/,/containers:/' /var/tmp/render-relocated-runs.yaml > /var/tmp/render-relocated-init-section.yaml
+          grep -A1 'mountPath: /data/runs' /var/tmp/render-relocated-init-section.yaml | grep 'name: runs' > /dev/null
+          # Fail closed: duplicate standard claim declarations (shared or
+          # durable-state), non-claim standard storage, disabled standard
+          # storage, a mount/path conflict, a readOnly standard root, and
+          # a mismatched worker or instance-config namespace each refuse
+          # the render with the guard's own message. A relocated
+          # controller.paths root is NOT here: the example profile
+          # inherits the derived mappings, so relocation renders by design
+          # (pinned below); a DECLARED derived claim at a stale root is
+          # what refuses, pinned by the set-file cases further down.
+          for spec in \
+            'workerExecutor.volumeClaims[0].name=pr-reviewer-runs|workerExecutor.volumeClaims[0].size=1Gi|must not redeclare the chart-created standard claim' \
+            'workerExecutor.volumeClaims[0].name=pr-reviewer-durable-state|workerExecutor.volumeClaims[0].size=1Gi|must not redeclare the chart-created durable-state claim' \
+            'controller.persistence.runs.type=hostPath|controller.persistence.runs.hostPath=/tmp/x|must be an operator-provided existingClaim or a chart-created persistentVolumeClaim' \
+            'controller.persistence.runs.enabled=false||is required as the standard shared storage' \
+            'controller.persistence.durable-state=null||is required (the standard storage is single-source' \
+            'controller.paths.runsRoot=data/runs||must be a non-empty absolute path starting with /' \
+            'controller.persistence.runs.globalMounts[0].path=/elsewhere||must include the writable controller.paths root' \
+            'controller.persistence.runs.globalMounts[0].path=/var/lib/pr-reviewer/runs|controller.persistence.runs.globalMounts[0].readOnly=true|mounted readOnly at the controller.paths root' \
+            'workerExecutor.namespace=other-ns||requires workerExecutor.namespace' \
+            'controller.enabled=false||requires controller.enabled'; do
+            IFS='|' read -r first second message <<< "$spec"
+            args=(--set "$first")
+            if [ -n "$second" ]; then args+=(--set "$second"); fi
+            if error="$(helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml "${args[@]}" 2>&1 >/dev/null)"; then
+              echo "invalid shared-storage configuration rendered: $first" >&2
+              exit 1
+            fi
+            printf '%s' "$error" | grep "$message" > /dev/null
+          done
+          # The instance config is authoritative for the worker Jobs'
+          # namespace: an inline config naming another namespace refuses.
+          printf '%s\n' \
+            'version: 1' \
+            'executor-profiles:' \
+            '  - name: k' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: other-ns' \
+            > /var/tmp/mismatched-ns-config.yaml
+          if error="$(helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml --set-file controller.instanceConfig=/var/tmp/mismatched-ns-config.yaml 2>&1 >/dev/null)"; then
+            echo "an instance config whose kubernetes namespace differs from the release namespace must refuse the render" >&2
+            exit 1
+          fi
+          printf '%s' "$error" | grep "must equal the release namespace" > /dev/null
+          # #1767: the derived mapping artifact's worker-profile consumer at
+          # render time — an inline kubernetes profile that repeats a derived
+          # standard claim at any other controller root refuses the render.
+          printf '%s\n' \
+            'version: 1' \
+            'executor-profiles:' \
+            '  - name: k' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: pr-reviewer' \
+            '      volumes:' \
+            '        - claim: pr-reviewer-runs' \
+            '          controller-root: /old/stale/root' \
+            > /var/tmp/divergent-root-config.yaml
+          if error="$(helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml --set-file controller.instanceConfig=/var/tmp/divergent-root-config.yaml 2>&1 >/dev/null)"; then
+            echo "an inline instance config repeating a derived claim at a stale root must refuse the render" >&2
+            exit 1
+          fi
+          printf '%s' "$error" | grep "must mount at the derived controller root" > /dev/null
+          # The guard's permissive side stays pinned: an inline profile's
+          # mapping on a NON-standard claim (here provisioned through
+          # workerExecutor.volumeClaims) must keep rendering, as must a
+          # profile that omits a standard claim entirely.
+          printf '%s\n' \
+            'version: 1' \
+            'executor-profiles:' \
+            '  - name: k' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: pr-reviewer' \
+            '      volumes:' \
+            '        - claim: pr-reviewer-runs' \
+            '          controller-root: /var/lib/pr-reviewer/runs' \
+            '        - claim: extra-advanced' \
+            '          controller-root: /srv/extra' \
+            > /var/tmp/advanced-mapping-config.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --set-file controller.instanceConfig=/var/tmp/advanced-mapping-config.yaml \
+            --set 'workerExecutor.volumeClaims[0].name=extra-advanced' \
+            --set 'workerExecutor.volumeClaims[0].size=1Gi' \
+            > /var/tmp/render-advanced-mapping.yaml
+          grep -q 'name: extra-advanced$' /var/tmp/render-advanced-mapping.yaml
+          # The guards are conditioned on the chart deriving shared claims:
+          # the legacy all-existingClaim posture keeps rendering — including
+          # a dedicated worker namespace, the pre-#1767 shape — because the
+          # operator provisions identical claims in every named namespace.
+          # The claim names are the old documented example's exactly
+          # (pr-reviewer-runs / pr-reviewer-workspace as existingClaims): an
+          # operator-provided claim may coincide with the chart-created name
+          # spelling, and the provisioning fact, not the name, must decide.
+          printf '%s\n' \
+            'version: 1' \
+            'default-executor-profile: k' \
+            'executor-profiles:' \
+            '  - name: k' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: workers' \
+            '      volumes:' \
+            '        - claim: pr-reviewer-runs' \
+            '          controller-root: /var/lib/pr-reviewer/runs' \
+            > /var/tmp/legacy-namespace-config.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --set controller.persistence.runs.existingClaim=pr-reviewer-runs \
+            --set controller.persistence.workspace-cache.existingClaim=pr-reviewer-workspace \
+            --set workerExecutor.namespace=workers \
+            --set 'workerExecutor.volumeClaims[0].name=pr-reviewer-runs' \
+            --set 'workerExecutor.volumeClaims[0].size=20Gi' \
+            --set 'workerExecutor.volumeClaims[1].name=pr-reviewer-workspace' \
+            --set 'workerExecutor.volumeClaims[1].size=20Gi' \
+            --set-file controller.instanceConfig=/var/tmp/legacy-namespace-config.yaml \
+            > /var/tmp/render-legacy-namespace.yaml
+          grep -q 'name: pr-reviewer-runs$' /var/tmp/render-legacy-namespace.yaml
+          # The root check applies to the default executor profile only:
+          # a non-default profile's raw advanced mapping may mount a
+          # derived claim at any root, while the named default still
+          # refuses a stale root.
+          printf '%s\n' \
+            'version: 1' \
+            'default-executor-profile: k' \
+            'executor-profiles:' \
+            '  - name: k' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: pr-reviewer' \
+            '      volumes:' \
+            '        - claim: pr-reviewer-runs' \
+            '          controller-root: /var/lib/pr-reviewer/runs' \
+            '  - name: adv' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: pr-reviewer' \
+            '      volumes:' \
+            '        - claim: pr-reviewer-runs' \
+            '          controller-root: /elsewhere/stale' \
+            > /var/tmp/non-default-divergent-config.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --set-file controller.instanceConfig=/var/tmp/non-default-divergent-config.yaml \
+            > /var/tmp/render-non-default-divergent.yaml
+          printf '%s\n' \
+            'version: 1' \
+            'default-executor-profile: k' \
+            'executor-profiles:' \
+            '  - name: k' \
+            '    kind: kubernetes' \
+            '    kubernetes:' \
+            '      namespace: pr-reviewer' \
+            '      volumes:' \
+            '        - claim: pr-reviewer-runs' \
+            '          controller-root: /stale/root' \
+            > /var/tmp/default-divergent-config.yaml
+          if error="$(helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml --set-file controller.instanceConfig=/var/tmp/default-divergent-config.yaml 2>&1 >/dev/null)"; then
+            echo "the default executor profile must still refuse a stale derived claim root" >&2
+            exit 1
+          fi
+          printf '%s' "$error" | grep "must mount at the derived controller root" > /dev/null
+          # A declared default that names a missing profile must not
+          # silently uncheck the kubernetes profiles: the root check falls
+          # back to every kubernetes profile, so the stale root refuses.
+          sed 's|default-executor-profile: k|default-executor-profile: nope|' \
+            /var/tmp/default-divergent-config.yaml > /var/tmp/unknown-default-config.yaml
+          if error="$(helm template pr-reviewer deploy/charts/pr-reviewer --namespace pr-reviewer -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml --set-file controller.instanceConfig=/var/tmp/unknown-default-config.yaml 2>&1 >/dev/null)"; then
+            echo "an untrusted default-executor-profile must not uncheck the kubernetes profiles" >&2
+            exit 1
+          fi
+          printf '%s' "$error" | grep "must mount at the derived controller root" > /dev/null
+          # #1725: Kubernetes-executor mode must render the chart-owned
+          # fix-roots init container — kubelet provisions claim roots as
+          # group-writable 0775 uid 0, which the runtime's cache-root trust
+          # check refuses, so the chart must fix them to 2750 1000:65532
+          # before the controller starts. The setgid bit is part of the
+          # contract: below-root components inherit group 65532 only from
+          # it, and the runtime never chgroups them.
+          awk '/^kind: Deployment$/,0' /var/tmp/render-kubernetes-executor.yaml | grep "name: fix-roots" > /dev/null
+          # tr joins (and squeezes) the folded YAML scalar: the fix command
+          # is one long string the emitter wraps across lines.
+          awk '/^kind: Deployment$/,0' /var/tmp/render-kubernetes-executor.yaml \
+            | tr '\n' ' ' | tr -s ' ' | grep -E 'chown 1000:65532 .* && chmod 2750 ' > /dev/null
+          # #1725 review: the fix-roots chown targets must actually exist in
+          # the init container — the common library must render the runs and
+          # workspace-cache globalMounts onto fix-roots, not just the app
+          # container. Extract only the initContainers section of the
+          # Deployment and require both mounts there.
+          awk '/initContainers:/,/containers:/' /var/tmp/render-kubernetes-executor.yaml \
+            > /var/tmp/render-init-section.yaml
+          grep -A1 'mountPath: /var/lib/pr-reviewer/runs' /var/tmp/render-init-section.yaml | grep 'name: runs' > /dev/null
+          grep -A1 'mountPath: /var/lib/pr-reviewer/cache' /var/tmp/render-init-section.yaml | grep 'name: workspace-cache' > /dev/null
+          # #1725 review: the fix-roots merge must preserve an
+          # operator-defined init container (the common-library map shape
+          # keyed by name) alongside the chart-owned one.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set controller.controllers.main.initContainers.operator-init.image.repository=busybox \
+            --set controller.controllers.main.initContainers.operator-init.image.tag=latest \
+            --set-json 'controller.controllers.main.initContainers.operator-init.command=["echo","ready"]' \
+            > /var/tmp/render-operator-init.yaml
+          awk '/initContainers:/,/containers:/' /var/tmp/render-operator-init.yaml | grep 'name: operator-init' > /dev/null
+          awk '/initContainers:/,/containers:/' /var/tmp/render-operator-init.yaml | grep 'name: fix-roots' > /dev/null
+          # Fail closed: a raw Kubernetes container LIST under
+          # controllers.main.initContainers is not the common-library map
+          # shape and must refuse the render with the actionable message,
+          # not an opaque sprig merge type error.
+          if list_err="$(helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set-json 'controller.controllers.main.initContainers=[{"name":"operator-init","image":"busybox:latest"}]' 2>&1 >/dev/null)"; then
+            echo "a raw list under controller.controllers.main.initContainers must refuse the render" >&2
+            exit 1
+          elif ! printf '%s' "$list_err" | grep 'map keyed by container name' > /dev/null; then
+            echo "list-shaped initContainers must fail with the map-shape guidance, got: $list_err" >&2
+            exit 1
+          fi
+          # Kubernetes-executor mode must also default off; explicit opt-in has two policies.
+          if grep -q '^kind: NetworkPolicy$' /var/tmp/render-kubernetes-executor.yaml; then
+            echo "unexpected default NetworkPolicy in Kubernetes-executor chart" >&2
+            exit 1
+          fi
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set networkPolicy.enabled=true > /var/tmp/render-kubernetes-executor-netpol.yaml
+          # The worker selector is only present when the policy is opted in.
+          grep -q 'app.kubernetes.io/managed-by: pr-reviewer-action' /var/tmp/render-kubernetes-executor-netpol.yaml
+          policy_count="$(grep -c '^kind: NetworkPolicy$' /var/tmp/render-kubernetes-executor-netpol.yaml || true)"
+          if [ "$policy_count" -ne 2 ]; then
+            echo "::error::expected 2 opt-in policies for Kubernetes executor; found $policy_count" >&2
+            exit 1
+          fi
+          # #1710: the credential env name must be derived exactly like the
+          # runtime's credentialEnvName — upper + [^A-Z0-9] → _ — so the
+          # example's hyphenated 'model-key' reference names the variable the
+          # controller actually reads, backed by the documented Secret.
+          grep -q -- "- name: PR_REVIEWER_CREDENTIAL_MODEL_KEY" /var/tmp/render-kubernetes-executor.yaml
+          if grep -q -- "- name: PR_REVIEWER_CREDENTIAL_MODEL-KEY" /var/tmp/render-kubernetes-executor.yaml; then
+            echo "::error::credential env name must be sanitized exactly like the runtime's credentialEnvName" >&2
+            exit 1
+          fi
+          grep -A4 -- "- name: PR_REVIEWER_CREDENTIAL_MODEL_KEY" /var/tmp/render-kubernetes-executor.yaml | grep 'name: model-credentials' > /dev/null
+          grep -A4 -- "- name: PR_REVIEWER_CREDENTIAL_MODEL_KEY" /var/tmp/render-kubernetes-executor.yaml | grep 'key: model-key' > /dev/null
+          # Property-style references sanitize identically (deliberately
+          # many-to-one, like the runtime): 'a-b', 'a.b' and 'a_b' all name
+          # PR_REVIEWER_CREDENTIAL_A_B.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml \
+            --namespace pr-reviewer \
+            --set 'controller.credentials.a-b.value=x' \
+            --set 'controller.credentials.a\.b.value=y' \
+            --set 'controller.credentials.a_b.value=z' \
+            > /var/tmp/render-credential-names.yaml
+          credential_env_count="$(grep -c -- '- name: PR_REVIEWER_CREDENTIAL_A_B' /var/tmp/render-credential-names.yaml || true)"
+          if [ "$credential_env_count" -ne 3 ]; then
+            echo "::error::expected 3 credential refs (a-b, a.b, a_b) to sanitize to PR_REVIEWER_CREDENTIAL_A_B; found $credential_env_count" >&2
+            exit 1
+          fi
+
+      - name: Render (custom pod labels)
+        run: |
+          set -euo pipefail
+          example=deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+          # (a) Worker pod labels reach the controller as typed deployment defaults.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --namespace pr-reviewer \
+            --set-json 'workerExecutor.podLabels={"team":"platform","app.example.com/tier":"review"}' \
+            > /var/tmp/render-worker-pod-labels.yaml
+          grep -A1 -- '- name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-worker-pod-labels.yaml \
+            | grep 'value:.*"podLabels":{"app.example.com/tier":"review","team":"platform"}' > /dev/null
+          # The empty state stays genuinely absent (chart convention).
+          if grep -A1 -- '- name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-kubernetes-executor.yaml \
+            | grep 'podLabels' > /dev/null; then
+            echo "the empty-state podLabels must stay absent from the defaults JSON" >&2
+            exit 1
+          fi
+          # (b) Controller passthrough labels render onto the Deployment pod template.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --namespace pr-reviewer \
+            --set-json 'controller.defaultPodOptions.labels={"team":"platform"}' \
+            > /var/tmp/render-controller-pod-labels.yaml
+          awk '/^kind: Deployment$/,0' /var/tmp/render-controller-pod-labels.yaml \
+            > /var/tmp/render-controller-pod-labels-deployment.yaml
+          grep -q 'team: platform' /var/tmp/render-controller-pod-labels-deployment.yaml
+          grep -A4 'matchLabels:' /var/tmp/render-controller-pod-labels-deployment.yaml \
+            | grep 'app.kubernetes.io/name: pr-reviewer' > /dev/null
+          # (c) An empty value is a valid label value: both surfaces render it.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --namespace pr-reviewer \
+            --set-json 'workerExecutor.podLabels={"team":""}' \
+            > /var/tmp/render-worker-empty-label.yaml
+          grep -A1 -- '- name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-worker-empty-label.yaml \
+            | grep 'value:.*"podLabels":{"team":""}' > /dev/null
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$example" \
+            --namespace pr-reviewer \
+            --set-json 'controller.defaultPodOptions.labels={"team":""}' \
+            > /var/tmp/render-controller-empty-label.yaml
+          awk '/^kind: Deployment$/,0' /var/tmp/render-controller-empty-label.yaml \
+            > /var/tmp/render-controller-empty-label-deployment.yaml
+          grep -q 'team: ""' /var/tmp/render-controller-empty-label-deployment.yaml
+          # (d) Fail closed: reserved identity keys (the hostile keys themselves)
+          # and invalid grammar refuse both surfaces. Full rules: docs/self-hosted-deployment.md.
+          for spec in \
+            'workerExecutor.podLabels={"app.kubernetes.io/managed-by":"evil"}|is reserved' \
+            'workerExecutor.podLabels={"pr-reviewer.io/job-hash":"x"}|is reserved' \
+            'workerExecutor.podLabels={"job-name":"x"}|is reserved' \
+            'workerExecutor.podLabels={"batch.kubernetes.io/controller-uid":"x"}|is reserved' \
+            'workerExecutor.podLabels={"Bad Key":"x"}|qualified label key' \
+            'workerExecutor.podLabels={"team":"a b"}|Kubernetes label value' \
+            'workerExecutor.podLabels={"k0":"v","k1":"v","k2":"v","k3":"v","k4":"v","k5":"v","k6":"v","k7":"v","k8":"v","k9":"v","k10":"v","k11":"v","k12":"v","k13":"v","k14":"v","k15":"v","k16":"v"}|at most 16 entries' \
+            'controller.defaultPodOptions.labels={"app.kubernetes.io/managed-by":"evil"}|is reserved' \
+            'controller.defaultPodOptions.labels={"controller-uid":"x"}|is reserved' \
+            'controller.defaultPodOptions.labels={"batch.kubernetes.io/job-name":"x"}|is reserved' \
+            'controller.defaultPodOptions.annotations={"app.kubernetes.io/managed-by":"x"}|is reserved' \
+            'controller.controllers.main.extraSelectorLabels={"app.kubernetes.io/managed-by":"evil"}|is reserved' \
+            'controller.controllers.main.extraSelectorLabels={"Bad Key":"x"}|qualified label key' \
+            'controller.controllers.main.labels={"app.kubernetes.io/managed-by":"evil"}|is reserved' \
+            'controller.controllers.main.annotations={"app.kubernetes.io/managed-by":"x"}|is reserved' \
+            'controller.controllers.main.pod.annotations={"helm.sh/chart":"x"}|is reserved'; do
+            IFS='|' read -r value message <<< "$spec"
+            if error="$(helm template pr-reviewer deploy/charts/pr-reviewer -f "$example" --namespace pr-reviewer --set-json "$value" 2>&1 >/dev/null)"; then
+              echo "reserved/invalid pod label rendered: $value" >&2
+              exit 1
+            fi
+            printf '%s' "$error" | grep "$message" > /dev/null
+          done
+
+      - name: Render (uppercase controller.fullnameOverride #1807)
+        run: |
+          set -euo pipefail
+          # The common library lowercases every object name it renders
+          # (bjw-s.common.lib.determineResourceNameFromValues), but Helm does
+          # not validate controller.fullnameOverride, so every chart-derived
+          # name must carry the same lowercase rule. Without it worker-rbac
+          # emits an uppercase (API-rejected) Role/RoleBinding and a subject
+          # that no longer names the lowercased controller ServiceAccount, and
+          # the instance-config Secret drifts from the Secret the pod mounts.
+          github_example=deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            --namespace pr-reviewer -f "$github_example" \
+            --set controller.fullnameOverride=UpperCtrl \
+            > /var/tmp/render-uppercase-override.yaml
+          # No derived object name may retain the uppercase spelling.
+          if grep -n "UpperCtrl" /var/tmp/render-uppercase-override.yaml; then
+            echo "::error::uppercase controller.fullnameOverride leaked into rendered object names" >&2
+            exit 1
+          fi
+          # The RoleBinding subject must name the ServiceAccount the library
+          # actually rendered; both are the lowercased fullname.
+          sa_name="$(awk 'BEGIN{RS="---"} /# Source: pr-reviewer\/templates\/controller\.yaml/{n=split($0,L,"\n");isSA=0;for(i=1;i<=n;i++)if(L[i]=="kind: ServiceAccount")isSA=1;if(isSA){for(i=1;i<=n;i++)if(L[i]~/^  name: /){sub(/^  name: /,"",L[i]);print L[i];exit}}}' /var/tmp/render-uppercase-override.yaml)"
+          subject_name="$(awk 'BEGIN{RS="---"} /# Source: pr-reviewer\/templates\/worker-rbac\.yaml/{n=split($0,L,"\n");isRB=0;for(i=1;i<=n;i++)if(L[i]=="kind: RoleBinding")isRB=1;if(isRB){s=0;c=0;for(i=1;i<=n;i++){if(L[i]=="subjects:")s=1;else if(s&&L[i]~/^  - kind: ServiceAccount/)c=1;else if(c&&L[i]~/^    name: /){sub(/^    name: /,"",L[i]);print L[i];exit}}}}' /var/tmp/render-uppercase-override.yaml)"
+          if [ "$sa_name" != "upperctrl" ] || [ "$subject_name" != "upperctrl" ]; then
+            echo "::error::controller ServiceAccount and the worker RoleBinding subject must both be the lowercased fullname; got sa=$sa_name subject=$subject_name" >&2
+            exit 1
+          fi
+          # The worker RBAC objects and the instance-config Secret/its mount
+          # carry the lowercased fullname prefix.
+          grep -q 'name: upperctrl-worker-executor$' /var/tmp/render-uppercase-override.yaml
+          grep -q 'name: upperctrl-instance-config$' /var/tmp/render-uppercase-override.yaml
+          grep -q 'secretName: upperctrl-instance-config$' /var/tmp/render-uppercase-override.yaml
+
+      - name: Render (global fullnameOverride #1807)
+        run: |
+          set -euo pipefail
+          # The common library resolves every name from global.nameOverride /
+          # global.fullnameOverride before the component ones (global wins)
+          # and lowercases the rendered result. The chart's fullname mirror
+          # read only the component values, so a global-override install
+          # desynced the chart-injected objects: the worker RoleBinding
+          # subject named a ServiceAccount that does not exist, and the
+          # instance-config Secret drifted from the Secret the pod mounts.
+          github_example=deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            --namespace pr-reviewer -f "$github_example" \
+            --set global.fullnameOverride=GlobalName \
+            --set dashboard.enabled=true --set dashboard.secret=dashsecret \
+            --set route.enabled=true --set route.hostnames[0]=pr.example.com \
+            --set route.parentRefs[0].name=gw \
+            --set monitoring.serviceMonitor.enabled=true \
+            > /var/tmp/render-global-override.yaml
+          # No derived object name may retain the uppercase spelling.
+          if grep -n "GlobalName" /var/tmp/render-global-override.yaml; then
+            echo "::error::uppercase global.fullnameOverride leaked into rendered object names" >&2
+            exit 1
+          fi
+          # The RoleBinding subject must name the ServiceAccount the library
+          # actually rendered; both are the lowercased global fullname.
+          sa_name="$(awk 'BEGIN{RS="---"} /# Source: pr-reviewer\/templates\/controller\.yaml/{n=split($0,L,"\n");isSA=0;for(i=1;i<=n;i++)if(L[i]=="kind: ServiceAccount")isSA=1;if(isSA){for(i=1;i<=n;i++)if(L[i]~/^  name: /){sub(/^  name: /,"",L[i]);print L[i];exit}}}' /var/tmp/render-global-override.yaml)"
+          subject_name="$(awk 'BEGIN{RS="---"} /# Source: pr-reviewer\/templates\/worker-rbac\.yaml/{n=split($0,L,"\n");isRB=0;for(i=1;i<=n;i++)if(L[i]=="kind: RoleBinding")isRB=1;if(isRB){s=0;c=0;for(i=1;i<=n;i++){if(L[i]=="subjects:")s=1;else if(s&&L[i]~/^  - kind: ServiceAccount/)c=1;else if(c&&L[i]~/^    name: /){sub(/^    name: /,"",L[i]);print L[i];exit}}}}' /var/tmp/render-global-override.yaml)"
+          if [ "$sa_name" != "globalname" ] || [ "$subject_name" != "globalname" ]; then
+            echo "::error::controller ServiceAccount and the worker RoleBinding subject must both be the lowercased global fullname; got sa=$sa_name subject=$subject_name" >&2
+            exit 1
+          fi
+          # Chart-derived objects on every resource-fullname path (worker
+          # RBAC, instance-config Secret and its mount, the standard
+          # webhook/admin Services referenced by the route and monitor)
+          # carry the lowercased global prefix.
+          grep -q 'name: globalname-worker-executor$' /var/tmp/render-global-override.yaml
+          grep -q 'name: globalname-instance-config$' /var/tmp/render-global-override.yaml
+          grep -q 'secretName: globalname-instance-config$' /var/tmp/render-global-override.yaml
+          grep -q '^  name: globalname-admin$' /var/tmp/render-global-override.yaml
+          grep -q '^  name: globalname-webhook$' /var/tmp/render-global-override.yaml
+          # The library-chain claim names are unchanged by the mirror fix:
+          # the shared-volumes artifact still references the claims the
+          # library rendered.
+          grep -q '"claim":"globalname-runs"' /var/tmp/render-global-override.yaml
+          grep -q 'claimName: globalname-runs$' /var/tmp/render-global-override.yaml
+          # Precedence: when both overrides are set the global one wins
+          # outright (the library's rule), so no object carries the
+          # component-override spelling either.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            --namespace pr-reviewer -f "$github_example" \
+            --set global.fullnameOverride=GlobalName \
+            --set controller.fullnameOverride=CompCtrl \
+            > /var/tmp/render-global-precedence.yaml
+          if grep -ni "compctrl" /var/tmp/render-global-precedence.yaml; then
+            echo "::error::component fullnameOverride must lose to global.fullnameOverride like the library, not appear in any rendered name" >&2
+            exit 1
+          fi
+          grep -q '^  name: globalname$' /var/tmp/render-global-precedence.yaml
+          grep -q 'name: globalname-instance-config$' /var/tmp/render-global-precedence.yaml
+
+      - name: Render (worker model-endpoint egress #1709)
+        run: |
+          set -euo pipefail
+          github_example=deploy/charts/pr-reviewer/examples/values-kubernetes-executor.yaml
+          controller_example=deploy/charts/pr-reviewer/examples/values-controller-only.yaml
+          worker_egress='[{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"llm"}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"litellm"}}}],"ports":[{"protocol":"TCP","port":4000}]}]'
+          controller_egress='[{"ports":[{"protocol":"TCP","port":6543}]}]'
+          # Bucket rendered documents by policy: the NetworkPolicy whose
+          # name carries the -worker / -controller suffix. Kind-scoping
+          # is required: the worker ServiceAccount shares the -worker
+          # name.
+          worker_doc() {
+            awk 'BEGIN{RS="---"} /kind: NetworkPolicy/ && $0 ~ /name: [-a-z0-9]+-worker/' "$1"
+          }
+          controller_doc() {
+            awk 'BEGIN{RS="---"} /kind: NetworkPolicy/ && $0 ~ /name: [-a-z0-9]+-controller/' "$1"
+          }
+          # Default opt-in posture: worker keeps DNS + TLS only, no 4000.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            --namespace pr-reviewer \
+            -f "$github_example" \
+            --set networkPolicy.enabled=true > /var/tmp/netpol-default.yaml
+          worker_default="$(worker_doc /var/tmp/netpol-default.yaml)"
+          if printf '%s' "$worker_default" | grep "port: 4000" > /dev/null; then
+            echo "::error::worker policy allows port 4000 without the override" >&2
+            exit 1
+          fi
+          printf '%s' "$worker_default" | grep "port: 443" > /dev/null
+          printf '%s' "$worker_default" | grep "port: 53" > /dev/null
+          # Configured exception: renders TCP 4000 to the selected pods in
+          # the WORKER policy only; the controller keeps its own
+          # additionalEgress and never sees the worker rule.
+          helm template pr-reviewer deploy/charts/pr-reviewer \
+            --namespace pr-reviewer \
+            -f "$github_example" \
+            --set networkPolicy.enabled=true \
+            --set-json "networkPolicy.workerAdditionalEgress=$worker_egress" \
+            --set-json "networkPolicy.additionalEgress=$controller_egress" \
+            > /var/tmp/netpol-worker-egress.yaml
+          worker="$(worker_doc /var/tmp/netpol-worker-egress.yaml)"
+          printf '%s' "$worker" | grep "port: 4000" > /dev/null
+          printf '%s' "$worker" | grep 'kubernetes.io/metadata.name: llm' > /dev/null
+          printf '%s' "$worker" | grep 'app.kubernetes.io/name: litellm' > /dev/null
+          if printf '%s' "$worker" | grep "port: 6543" > /dev/null; then
+            echo "::error::controller additionalEgress leaked into the worker policy" >&2
+            exit 1
+          fi
+          controller="$(controller_doc /var/tmp/netpol-worker-egress.yaml)"
+          printf '%s' "$controller" | grep "port: 6543" > /dev/null
+          if printf '%s' "$controller" | grep "port: 4000" > /dev/null; then
+            echo "::error::workerAdditionalEgress leaked into the controller policy" >&2
+            exit 1
+          fi
+          if printf '%s' "$controller" | grep "litellm" > /dev/null; then
+            echo "::error::worker selector labels leaked into the controller policy" >&2
+            exit 1
+          fi
+          # Selector families stay disjoint: exactly the two policies.
+          policy_count="$(grep -c '^kind: NetworkPolicy$' /var/tmp/netpol-worker-egress.yaml || true)"
+          if [ "$policy_count" -ne 2 ]; then
+            echo "::error::expected 2 opt-in policies; found $policy_count" >&2
+            exit 1
+          fi
+          # Fail closed: a worker exception with no rendered worker policy
+          # (controller-only deployment, or the policy disabled) refuses
+          # with the guard's own message, not any unrelated breakage.
+          refusal="$(helm template pr-reviewer deploy/charts/pr-reviewer \
+            -f "$controller_example" \
+            --set networkPolicy.enabled=true \
+            --set-json "networkPolicy.workerAdditionalEgress=$worker_egress" 2>&1 >/dev/null || true)"
+          if ! printf '%s' "$refusal" | grep "workerAdditionalEgress requires" > /dev/null; then
+            echo "::error::workerAdditionalEgress without a kubernetes worker executor must refuse the render with the guard message" >&2
+            exit 1
+          fi
+          refusal="$(helm template pr-reviewer deploy/charts/pr-reviewer \
+            --namespace pr-reviewer \
+            -f "$github_example" \
+            --set networkPolicy.enabled=false \
+            --set-json "networkPolicy.workerAdditionalEgress=$worker_egress" 2>&1 >/dev/null || true)"
+          if ! printf '%s' "$refusal" | grep "workerAdditionalEgress requires" > /dev/null; then
+            echo "::error::workerAdditionalEgress with networkPolicy disabled must refuse the render with the guard message" >&2
+            exit 1
+          fi
+
+      - name: Render (standard mode #1768)
+        run: |
+          set -euo pipefail
+          chart=deploy/charts/pr-reviewer
+          base=$chart/examples/values-kubernetes-executor.yaml
+          standard=$chart/examples/values-standard.yaml
+          # Every render in this step pins --namespace: without it helm
+          # renders in "default", and the #1767 namespace guard refuses the
+          # standard example (its inline config names the pr-reviewer
+          # release namespace) for the wrong reason.
+          helm lint --namespace pr-reviewer "$chart" -f "$base" -f "$standard"
+          helm template pr-reviewer "$chart" -f "$base" -f "$standard" --namespace pr-reviewer > /var/tmp/render-standard.yaml
+          awk 'BEGIN{RS="---"} /kind: Service/ && $0 !~ /ServiceAccount/ && /name: pr-reviewer-admin/' /var/tmp/render-standard.yaml | grep 'port: 8081' > /dev/null
+          awk 'BEGIN{RS="---"} /kind: Service/ && $0 !~ /ServiceAccount/ && /name: pr-reviewer-webhook/' /var/tmp/render-standard.yaml | grep 'port: 8080' > /dev/null
+          grep -q 'kind: HTTPRoute' /var/tmp/render-standard.yaml
+          for path in /hook /admin /auth /dashboard; do grep -Fq "value: $path" /var/tmp/render-standard.yaml; done
+          grep -Fq 'type: Exact' /var/tmp/render-standard.yaml
+          grep -Fq 'targetPort: 8081' /var/tmp/render-standard.yaml
+          grep -q 'PR_REVIEWER_ADMIN_DASHBOARD' /var/tmp/render-standard.yaml
+          grep -q 'PR_REVIEWER_WEBHOOK_PORT' /var/tmp/render-standard.yaml
+          grep -q 'PR_REVIEWER_ADMIN_PORT' /var/tmp/render-standard.yaml
+          route_doc() { awk 'BEGIN{RS="---"} /kind: HTTPRoute/' "$1"; }
+          route_doc /var/tmp/render-standard.yaml > /var/tmp/render-standard-route.yaml
+          # Rule order is contract: specific prefixes first, the Exact '/'
+          # dashboard rule LAST (the root swallows nothing before it).
+          order="$(grep -F 'value: ' /var/tmp/render-standard-route.yaml | tr -d ' ' | tr '\n' '|')"
+          if [ "$order" != "value:/hook|value:/admin|value:/auth|value:/dashboard|value:/|" ]; then
+            echo "::error::unexpected HTTPRoute rule order: $order" >&2
+            exit 1
+          fi
+          if grep -Eq 'filters:|urlRewrite|/metrics|/healthz' /var/tmp/render-standard-route.yaml; then exit 1; fi
+          # Negative cases must fail for their own deterministic guard.
+          expect_refusal() {
+            fragment=$1; shift
+            if output=$(helm template pr-reviewer "$chart" --namespace pr-reviewer -f "$base" "$@" 2>&1); then
+              echo "expected refusal: $fragment" >&2; exit 1
+            fi
+            printf '%s' "$output" | grep -F "$fragment" > /dev/null
+          }
+          expect_refusal 'webhook.enabled conflicts' -f "$standard" --set controller.webhook.enabled=true
+          expect_refusal 'dashboard.enabled conflicts' -f "$standard" --set controller.admin.enabled=true
+          # Advanced residue must never silently shadow a standard section.
+          # The standard merge overwrites enabled/type/forceRename/ports,
+          # so the guards refuse only what the merge cannot remove: extra
+          # keys, extra ports, and explicit advanced enablement.
+          expect_refusal 'controller.service.webhook.extra-key conflicts with the standard webhook Service derivation' -f "$standard" --set controller.service.webhook.extra-key=x
+          expect_refusal 'controller.service.webhook.ports.extra conflicts with the standard webhook Service derivation' -f "$standard" --set controller.service.webhook.ports.extra.port=1
+          expect_refusal 'conflicts with the standard dashboard Service derivation' -f "$standard" --set controller.service.admin.enabled=true
+          expect_refusal 'controller.webhook.existingSecret.name conflicts' -f "$standard" --set controller.webhook.existingSecret.name=other-secret
+          expect_refusal 'controller.admin.token conflicts' -f "$standard" --set controller.admin.token=other-token
+          expect_refusal 'serviceMonitor.port must equal the admin listener port' -f "$standard" --set serviceMonitor.port=9999
+          expect_refusal 'route.raw requires route.enabled: true' --set-json 'route.raw={"apiVersion":"gateway.networking.k8s.io/v1","kind":"HTTPRoute","metadata":{"name":"raw"}}'
+          expect_refusal 'route.hostnames is required' -f "$standard" --set-json route.hostnames=[]
+          expect_refusal 'route.parentRefs is required' -f "$standard" --set-json route.parentRefs=[]
+          expect_refusal 'route.raw is exclusive' -f "$standard" --set-json 'route.raw={"apiVersion":"gateway.networking.k8s.io/v1","kind":"HTTPRoute","metadata":{"name":"raw"}}'
+          expect_refusal 'requires dashboard.enabled or controller.admin.enabled' --set monitoring.serviceMonitor.enabled=true
+          # monitoring stays nullable (#1768 review round 4): a null
+          # override anywhere on the monitoring/serviceMonitor path reads
+          # as "monitor disabled" — the render must succeed WITHOUT a
+          # ServiceMonitor, never a nil-pointer template error.
+          for monitor_null in monitoring=null monitoring.serviceMonitor=null; do
+            monitor_null_out="$(helm template pr-reviewer "$chart" -f "$base" -f "$standard" \
+              --namespace pr-reviewer \
+              --set "$monitor_null")"
+            if printf '%s' "$monitor_null_out" | grep 'kind: ServiceMonitor' > /dev/null; then
+              echo "::error::--set $monitor_null must render without a ServiceMonitor" >&2
+              exit 1
+            fi
+          done
+          # #1808: nulling the ADVANCED section while the monitor is still
+          # enabled through the standard side refuses the render with the
+          # guard message (the enabled path reads port/path/interval from
+          # that section), never a nil-pointer template error.
+          expect_refusal 'serviceMonitor must be a mapping while the monitor is enabled' -f "$standard" --set serviceMonitor=null
+          # The advanced section stays nullable too (monitoring off by
+          # default there): `serviceMonitor: null` must render, never a
+          # nil-pointer error on the disabled path.
+          helm template pr-reviewer "$chart" \
+            -f "$chart/examples/values-controller-only.yaml" \
+            --namespace pr-reviewer \
+            --set serviceMonitor=null > /dev/null
+          # The enabled case stays first-class: standard mode renders the
+          # ServiceMonitor (target port derived from the admin listener).
+          grep -q 'kind: ServiceMonitor' /var/tmp/render-standard.yaml
+          expect_refusal 'requires an enabled webhook or dashboard backend' \
+            --set route.enabled=true \
+            --set-json 'route.hostnames=["pr-reviewer.example.com"]' \
+            --set-json 'route.parentRefs=[{"name":"envoy-external","namespace":"network"}]' \
+            --set controller.webhook.enabled=false --set controller.service.webhook.enabled=false
+          expect_refusal 'requires non-empty apiVersion, kind HTTPRoute' -f "$base" --set route.enabled=true --set-json 'route.raw={"apiVersion":"gateway.networking.k8s.io/v1","metadata":{"name":"raw"}}'
+          # The intake path is standard-mode configurable: Gitea/GitLab
+          # instances route their canonical path instead of /hook, still as
+          # the FIRST rule.
+          helm template pr-reviewer "$chart" -f "$base" -f "$standard" \
+            --namespace pr-reviewer \
+            --set webhook.path=/webhooks/gitea > /var/tmp/render-standard-gitea.yaml
+          gitea_order="$(route_doc /var/tmp/render-standard-gitea.yaml | grep -F 'value: ' | tr -d ' ' | tr '\n' '|')"
+          if [ "$gitea_order" != "value:/webhooks/gitea|value:/admin|value:/auth|value:/dashboard|value:/|" ]; then
+            echo "::error::unexpected HTTPRoute rule order with webhook.path override: $gitea_order" >&2
+            exit 1
+          fi
+          if route_doc /var/tmp/render-standard-gitea.yaml | grep -F 'value: /hook' > /dev/null; then
+            echo "::error::webhook.path override must replace the /hook rule" >&2
+            exit 1
+          fi
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=/admin
+          # Gateway API PathPrefix matching is element-based and ignores a
+          # trailing '/', so the collision check is semantic, not exact:
+          # /admin/, /auth/, /dashboard/ must refuse exactly like their
+          # reserved spellings, /admin/api is under the reserved prefix, and
+          # //admin collapses to /admin on slash-normalizing infrastructure.
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=/admin/
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=/auth/
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=/dashboard/
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=/admin/api
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=//admin
+          # The root spellings exercise the normalization's all-slash
+          # fallback ("/" must never normalize into acceptance), and the
+          # degenerate-segment spellings must refuse outright (an intake
+          # rule that never matches is silently dead deliveries).
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=/
+          expect_refusal 'collides with the reserved admin surface' -f "$standard" --set webhook.path=//
+          expect_refusal 'must not contain empty path segments' -f "$standard" --set webhook.path=//hook
+          expect_refusal 'must not contain dot segments' -f "$standard" --set webhook.path=/foo/../admin
+          expect_refusal 'conflicts with the standard dashboard (standard mode derives token auth)' -f "$standard" --set controller.admin.auth.oidc.clientSecret=leftover
+          # A listener-port override stays first-class: the derived Service
+          # port follows it (the chart's own default Service port must not
+          # trip the residue guard).
+          helm template pr-reviewer "$chart" -f "$base" -f "$standard" \
+            --namespace pr-reviewer \
+            --set controller.webhook.port=9090 > /var/tmp/render-standard-port.yaml
+          awk 'BEGIN{RS="---"} /kind: Service/ && /name: pr-reviewer-webhook/' /var/tmp/render-standard-port.yaml | grep 'port: 9090' > /dev/null
+          grep -A2 'name: PR_REVIEWER_WEBHOOK_PORT' /var/tmp/render-standard-port.yaml | grep 'value: "9090"' > /dev/null
+          awk 'BEGIN{RS="---"} /kind: Service/ && /name: pr-reviewer-webhook/' /var/tmp/render-standard-port.yaml | grep 'targetPort: 9090' > /dev/null
+          # The gateway NetworkPolicy allowance is scoped to the route's
+          # parentRef namespaces, never any-source (the port also serves
+          # the unauthenticated /metrics, /healthz, /readyz endpoints).
+          helm template pr-reviewer "$chart" -f "$base" -f "$standard" \
+            --namespace pr-reviewer \
+            --set networkPolicy.enabled=true > /var/tmp/render-standard-netpol.yaml
+          netpol_doc() { awk 'BEGIN{RS="---"} /kind: NetworkPolicy/ && /-controller/' "$1"; }
+          netpol_doc /var/tmp/render-standard-netpol.yaml | grep 'kubernetes.io/metadata.name' > /dev/null
+          netpol_doc /var/tmp/render-standard-netpol.yaml | grep -E '^[[:space:]]*- network[[:space:]]*$' > /dev/null
+          # The gateway allowance lists ONLY the parentRef namespaces: with
+          # every parentRef carrying a namespace, the release namespace must
+          # not appear in the matchExpressions values.
+          if netpol_doc /var/tmp/render-standard-netpol.yaml | sed -n '/operator: In/,/^      ports:/p' | grep -E '^[[:space:]]*- (default|pr-reviewer)[[:space:]]*$' > /dev/null; then
+            echo "::error::gateway allowance must not include the release namespace when every parentRef names one" >&2
+            exit 1
+          fi
+          if ! netpol_doc /var/tmp/render-standard-netpol.yaml | awk '/^  ingress:/{ing=1;next} /^  egress:/{ing=0} ing && /^    - /{if (rule&&p8081&&!from) bad++; rule=1; from=($0~/^    - from:/); p8081=0; next} ing && rule && /port: 8081/{p8081=1} END{if (rule&&p8081&&!from) bad++; exit bad>0}'; then
+            echo "::error::an ingress rule exposes the admin port without a from: scope" >&2
+            exit 1
+          fi
+          # Standard mode enables the monitor, so the scrape allowance (the
+          # ONLY release-namespace matchLabels selector in the controller
+          # policy — the gateway allowance lists parentRef namespaces, the
+          # DNS egress names kube-system) renders here.
+          netpol_doc /var/tmp/render-standard-netpol.yaml | grep 'kubernetes.io/metadata.name: pr-reviewer' > /dev/null
+          # ...and a null monitoring override drops exactly that allowance
+          # while BOTH policies stay (controller + worker; nil-safe lookups,
+          # #1768 review round 4: `monitoring: null` reads as "monitor
+          # disabled", never a nil-pointer template error).
+          helm template pr-reviewer "$chart" -f "$base" -f "$standard" \
+            --namespace pr-reviewer \
+            --set monitoring=null \
+            --set networkPolicy.enabled=true > /var/tmp/render-standard-netpol-no-monitor.yaml
+          if netpol_doc /var/tmp/render-standard-netpol-no-monitor.yaml | grep 'kubernetes.io/metadata.name: pr-reviewer' > /dev/null; then
+            echo "::error::monitoring: null must drop the Prometheus scrape allowance" >&2
+            exit 1
+          fi
+          if [ "$(grep -c '^kind: NetworkPolicy$' /var/tmp/render-standard-netpol-no-monitor.yaml)" -ne 2 ]; then
+            echo "::error::monitoring: null must not drop the NetworkPolicy itself" >&2
+            exit 1
+          fi
+          # Raw passthrough positive path: the complete operator manifest
+          # renders verbatim (chart adds nothing).
+          helm template pr-reviewer "$chart" -f "$base" \
+            --namespace pr-reviewer \
+            --set route.enabled=true \
+            --set-json 'route.raw={"apiVersion":"gateway.networking.k8s.io/v1","kind":"HTTPRoute","metadata":{"name":"byo-route"},"spec":{"parentRefs":[{"name":"envoy-external","namespace":"network"}],"rules":[{"matches":[{"path":{"type":"PathPrefix","value":"/webhooks/forgejo"}}],"backendRefs":[{"name":"pr-reviewer","port":8080}]}]}}' \
+            > /var/tmp/render-raw-route.yaml
+          route_doc /var/tmp/render-raw-route.yaml | grep 'name: byo-route' > /dev/null
+          route_doc /var/tmp/render-raw-route.yaml | grep 'backendRefs:' > /dev/null
+          if route_doc /var/tmp/render-raw-route.yaml | grep 'app.kubernetes.io/managed-by' > /dev/null; then
+            echo "::error::route.raw must render verbatim without injected chart labels" >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Render (standard instance config #1765)
+        run: |
+          set -euo pipefail
+          chart=deploy/charts/pr-reviewer
+          example=$chart/examples/values-standard-config.yaml
+          helm lint --namespace pr-reviewer "$chart" -f "$example"
+          helm template pr-reviewer "$chart" -f "$example" --namespace pr-reviewer \
+            > /var/tmp/render-standard-config.yaml
+          # The generated document validates through the SAME production
+          # parser raw configs use (scripts/validate-chart-instance-config.mjs
+          # bundles src/config/instance-config.ts and the shipped contract).
+          npm ci --no-audit --no-fund
+          node scripts/validate-chart-instance-config.mjs /var/tmp/render-standard-config.yaml \
+            > /var/tmp/render-standard-config-check.txt 2>&1
+          cat /var/tmp/render-standard-config-check.txt
+          # Single-source repository list: the same config.repos value is
+          # the adoption allowlist (the validator above proves the poll
+          # targets and the allowlist carry the same identities) and the
+          # reconciliation poll target.
+          grep -A1 'name: PR_REVIEWER_RECONCILE_REPOS' /var/tmp/render-standard-config.yaml \
+            | grep 'value: example-org/example-repo' > /dev/null
+          grep -A1 'name: PR_REVIEWER_RECONCILE_INTERVAL_MS' /var/tmp/render-standard-config.yaml \
+            | grep 'value: "900000"' > /dev/null
+          # Credentials are wired once: the chart-owned internal references
+          # bind to the operator's Secrets without alias coordination.
+          grep -A1 'name: PR_REVIEWER_GITHUB_APP_ID' /var/tmp/render-standard-config.yaml | grep 'value: "123456"' > /dev/null
+          grep -A1 'name: PR_REVIEWER_GITHUB_APP_INSTALLATION_ID' /var/tmp/render-standard-config.yaml | grep 'value: "4242"' > /dev/null
+          grep -A4 'name: PR_REVIEWER_CREDENTIAL_MODEL' /var/tmp/render-standard-config.yaml | grep 'name: model-credentials' > /dev/null
+          grep -A4 'name: PR_REVIEWER_CREDENTIAL_MODEL' /var/tmp/render-standard-config.yaml | grep 'key: api-key' > /dev/null
+          # #1766: the synthesized profile resolves to a COMPLETE spec from
+          # the chart's own env, and every fact it inherits (image, TTL, the
+          # shared claim mappings) plus the namespace and ServiceAccount it
+          # names come from the provisioning side, not from operator input.
+          grep -q "executor profile 'k8s-jobs' resolves to a complete spec" \
+            /var/tmp/render-standard-config-check.txt
+          grep -q 'image ghcr.io/misospace/pr-reviewer-worker:' \
+            /var/tmp/render-standard-config-check.txt
+          grep -q 'namespace pr-reviewer, service-account pr-reviewer-worker' \
+            /var/tmp/render-standard-config-check.txt
+          grep -q '2 shared claim mapping' /var/tmp/render-standard-config-check.txt
+          awk 'BEGIN{RS="---"} /name: pr-reviewer-instance-config/ && /kind: Secret/' \
+            /var/tmp/render-standard-config.yaml > /var/tmp/render-standard-config-secret.yaml
+          grep -q 'default-executor-profile: k8s-jobs' /var/tmp/render-standard-config-secret.yaml
+          grep -q 'max-reviews: 2' /var/tmp/render-standard-config-secret.yaml
+          # Exactly one profile, and it restates no deployment fact the
+          # chart already owns: no image, resources, TTL, volumes, or
+          # runtime class appears in the generated document.
+          if [ "$(grep -c 'kind: kubernetes' /var/tmp/render-standard-config-secret.yaml)" != "1" ]; then
+            echo "standard Kubernetes mode must synthesize exactly one executor profile" >&2
+            exit 1
+          fi
+          if grep -Eq 'image:|ttl|resources:|volumes:|runtime-class-name' /var/tmp/render-standard-config-secret.yaml; then
+            echo "the generated instance config must not restate executor deployment facts the chart provides through its env" >&2
+            exit 1
+          fi
+          # With the Kubernetes worker off, nothing is synthesized (and the
+          # profile-only knob has to be unset for the render to pass at all,
+          # pinned in the refusal below).
+          if helm template pr-reviewer "$chart" --namespace pr-reviewer -f "$example" \
+               --set workerExecutor.mode=disabled \
+               --set workerExecutor.maxReviews=null \
+               | awk 'BEGIN{RS="---"} /name: pr-reviewer-instance-config/ && /kind: Secret/' \
+               | grep 'executor-profiles' > /dev/null; then
+            echo "workerExecutor.mode: disabled must not synthesize an executor profile" >&2
+            exit 1
+          fi
+          # The configured set has to ADOPT, not merely become eligible: the
+          # parser's own default for discovered-default is skip.
+          grep -q 'discovered-default: adopt' /var/tmp/render-standard-config-secret.yaml
+          # Raw mode and standard mode cannot co-own; advanced residue
+          # cannot shadow the derived wiring.
+          expect_refusal() {
+            fragment=$1; shift
+            if output=$(helm template pr-reviewer "$chart" --namespace pr-reviewer -f "$example" "$@" 2>&1); then
+              echo "expected refusal: $fragment" >&1; exit 1
+            fi
+            printf '%s' "$output" | grep -F "$fragment" > /dev/null
+          }
+          expect_refusal 'controller.instanceConfig and controller.instanceConfigExistingSecret are the advanced raw-mode owners' --set controller.instanceConfig=x
+          expect_refusal 'controller.instanceConfig and controller.instanceConfigExistingSecret are the advanced raw-mode owners' --set controller.instanceConfigExistingSecret.name=other
+          expect_refusal 'controller.credentials conflicts with the standard config section' --set 'controller.credentials.foo.value=x'
+          expect_refusal 'controller.reconcile.repos conflicts with config.repos' --set 'controller.reconcile.repos[0]=a/b'
+          expect_refusal 'conflicts with config.github.installationId' --set-string controller.reconcile.githubInstallationId=1
+          expect_refusal 'the advanced Forgejo wiring' --set controller.forgeAuth.platform=forgejo
+          expect_refusal 'controller.forgeAuth.github conflicts with the standard config.github section' --set-string controller.forgeAuth.github.appId=99
+          expect_refusal 'config.repos is required' --set-json 'config.repos=[]'
+          # A dot-only repository entry is refused by both layers: the values
+          # schema first, and the template when schema validation is skipped.
+          expect_refusal 'does not match pattern' --set 'config.repos[0]=../x'
+          expect_refusal 'must not contain a dot-only segment' --skip-schema-validation --set 'config.repos[0]=../x'
+          # Secret keys reach the cluster as Secret data keys and mounted file
+          # names, so the chart refuses names Kubernetes cannot mount.
+          expect_refusal 'must be a Kubernetes Secret key name' --set config.github.secretKey=..pem
+          expect_refusal 'must be a Kubernetes Secret key name' --set config.model.secretKey=..data
+          expect_refusal 'config.github.existingSecret and config.github.secret are mutually exclusive' --set config.github.secret=inline
+          expect_refusal 'config.model.existingSecret and config.model.secret are mutually exclusive' --set config.model.secret=inline
+          # #1766: the synthesized profile is the standard mode's only
+          # executor owner. What it cannot express refuses rather than
+          # provision a resource no worker would mount.
+          expect_refusal 'workerExecutor.volumeClaims entry "extra" provisions a claim the synthesized profile never mounts' \
+            --set 'workerExecutor.volumeClaims[0].name=extra' --set 'workerExecutor.volumeClaims[0].size=1Gi'
+          # The documented pre-#1767 provisioner posture stays allowed here:
+          # a volumeClaims entry naming a claim the operator provides through
+          # controller.persistence.*.existingClaim provisions exactly the claim
+          # the synthesized profile inherits by mapping, so it is mounted.
+          helm template pr-reviewer "$chart" -f "$example" --namespace pr-reviewer \
+            --set controller.persistence.runs.existingClaim=ops-runs \
+            --set 'workerExecutor.volumeClaims[0].name=ops-runs' \
+            --set 'workerExecutor.volumeClaims[0].size=20Gi' \
+            > /var/tmp/render-standard-config-provisioner.yaml
+          # Provisioned once, referenced by the derived mapping, and the other
+          # standard claim keeps its chart-created name.
+          [ "$(grep -c '^kind: PersistentVolumeClaim$' /var/tmp/render-standard-config-provisioner.yaml)" -eq 3 ]
+          awk 'BEGIN{RS="---"} /kind: PersistentVolumeClaim/ && /\n  name: ops-runs\n/ {found=1} END{exit !found}' /var/tmp/render-standard-config-provisioner.yaml
+          grep -A1 -- '- name: PR_REVIEWER_KUBERNETES_SHARED_VOLUMES' /var/tmp/render-standard-config-provisioner.yaml \
+            | grep 'value:.*{"claim":"ops-runs","controllerRoot":"\/var\/lib\/pr-reviewer\/runs"}' > /dev/null
+          node scripts/validate-chart-instance-config.mjs /var/tmp/render-standard-config-provisioner.yaml \
+            | grep '2 shared claim mapping' > /dev/null
+          # The chart-created spelling keeps the precise #1767 message, not the
+          # generic one above, so the guard ordering stays diagnosable.
+          expect_refusal 'must not redeclare the chart-created standard claim' \
+            --set 'workerExecutor.volumeClaims[0].name=pr-reviewer-runs' --set 'workerExecutor.volumeClaims[0].size=1Gi'
+          expect_refusal 'workerExecutor.serviceAccount.name is required in standard config mode' \
+            --set workerExecutor.serviceAccount.name=
+          # #1766 review: the disabled-mode case refuses too rather than
+          # silently dropping the profile-only knob.
+          expect_refusal 'set workerExecutor.mode: kubernetes, or unset workerExecutor.maxReviews' \
+            --set workerExecutor.mode=disabled
+          # #1766 review: the OVERRIDE postures the profile derives from must
+          # actually render, and the generated profile must name the very
+          # objects the chart provisions under those overrides (a profile that
+          # drifted from the provisioned ServiceAccount/namespace is what a
+          # source-string assertion cannot see).
+          helm template pr-reviewer "$chart" -f "$example" --namespace pr-reviewer \
+            --set workerExecutor.serviceAccount.name=dedicated-worker \
+            --set workerExecutor.namespace=pr-reviewer \
+            > /var/tmp/render-standard-config-overrides.yaml
+          node scripts/validate-chart-instance-config.mjs /var/tmp/render-standard-config-overrides.yaml \
+            > /var/tmp/render-standard-config-overrides-check.txt 2>&1
+          cat /var/tmp/render-standard-config-overrides-check.txt
+          grep -q 'namespace pr-reviewer, service-account dedicated-worker' \
+            /var/tmp/render-standard-config-overrides-check.txt
+          awk 'BEGIN{RS="---"} /name: pr-reviewer-instance-config/ && /kind: Secret/' \
+            /var/tmp/render-standard-config-overrides.yaml > /var/tmp/render-standard-config-overrides-secret.yaml
+          grep -q 'service-account: dedicated-worker' /var/tmp/render-standard-config-overrides-secret.yaml
+          grep -q 'namespace: pr-reviewer' /var/tmp/render-standard-config-overrides-secret.yaml
+          # The names in the profile are the provisioned object's own names.
+          awk 'BEGIN{RS="---"} /kind: ServiceAccount/ && /\n  name: dedicated-worker\n/ && /\n  namespace: pr-reviewer\n/ {found=1} END{exit !found}' \
+            /var/tmp/render-standard-config-overrides.yaml
+          # And both synthesized names must satisfy the runtime's DNS-1123
+          # grammar at RENDER time: the profile is only parsed when the
+          # controller boots, so an ungrammatical name would deploy and then
+          # crash-loop instead of refusing the install.
+          expect_refusal 'workerExecutor.serviceAccount.name "Bad_Name" must be a DNS-1123 label' \
+            --set workerExecutor.serviceAccount.name=Bad_Name
+          expect_refusal 'synthesized executor profile namespace "Bad_NS" must be a DNS-1123 label' \
+            --set workerExecutor.namespace=Bad_NS
+          # The grammar check is not incidental to the #1767 namespace-equality
+          # guard: with an all-existingClaim posture no claim is chart-created,
+          # so equality stays silent and only the grammar refuses.
+          expect_refusal 'synthesized executor profile namespace "Bad_NS" must be a DNS-1123 label' \
+            --set controller.persistence.runs.existingClaim=ops-runs \
+            --set controller.persistence.workspace-cache.existingClaim=ops-cache \
+            --set workerExecutor.namespace=Bad_NS
+          # The release namespace is the other source of that same value.
+          if output=$(helm template pr-reviewer "$chart" -f "$example" \
+               --namespace Bad_NS 2>&1); then
+            echo "expected refusal: a release namespace the API server would reject" >&2
+            exit 1
+          fi
+          printf '%s' "$output" | grep -F 'must be a DNS-1123 label' > /dev/null
+          # The grammar's own boundary, not just an obviously bad name: 63
+          # characters is the DNS-1123 label limit and must render, 64 must
+          # refuse exactly as the runtime's parser would.
+          label63="$(printf 'a%.0s' {1..63})"
+          helm template pr-reviewer "$chart" -f "$example" --namespace pr-reviewer \
+            --set "workerExecutor.serviceAccount.name=$label63" > /dev/null
+          expect_refusal 'must be a DNS-1123 label' \
+            --set "workerExecutor.serviceAccount.name=${label63}b"
+          # The standard section stays inert when it carries no content:
+          # raw mode alone keeps rendering exactly as before.
+          helm template pr-reviewer "$chart" --namespace pr-reviewer \
+            -f "$chart/examples/values-kubernetes-executor.yaml" > /dev/null
+          # And a standard-mode knob left set under raw mode refuses too —
+          # nothing there would consume it.
+          if output=$(helm template pr-reviewer "$chart" --namespace pr-reviewer \
+               -f "$chart/examples/values-kubernetes-executor.yaml" \
+               --set workerExecutor.maxReviews=4 2>&1); then
+            echo "expected refusal: workerExecutor.maxReviews under raw instance-config mode" >&1
+            exit 1
+          fi
+          printf '%s' "$output" | grep -F 'workerExecutor.maxReviews configures the executor profile' > /dev/null
+
+      - name: Render (minimal standard install fixture #1769)
+        # The canonical minimal example is the regression contract for the
+        # #1764 umbrella: an ordinary production topology expressed ONLY by
+        # environment-specific facts. A future chart change that pushes
+        # internal controller/worker composition back onto this file must
+        # break here. The assertions are semantic — they name the known
+        # boilerplate classes the fixture stays free of — never a brittle
+        # line count.
+        run: |
+          set -euo pipefail
+          chart=deploy/charts/pr-reviewer
+          minimal=$chart/examples/values-standard-minimal.yaml
+          helm lint --namespace pr-reviewer "$chart" -f "$minimal"
+          helm template pr-reviewer "$chart" --namespace pr-reviewer -f "$minimal" \
+            > /var/tmp/render-minimal.yaml
+          # The synthesized instance config validates through the SAME
+          # production parser raw configs use, and resolves the Kubernetes
+          # profile to a complete spec from the chart's own environment.
+          node scripts/validate-chart-instance-config.mjs /var/tmp/render-minimal.yaml \
+            > /var/tmp/render-minimal-check.txt 2>&1
+          cat /var/tmp/render-minimal-check.txt
+          grep -q "executor profile 'k8s-jobs' resolves to a complete spec" \
+            /var/tmp/render-minimal-check.txt
+
+          # ── the fixture carries none of the boilerplate classes ──────
+          # Scan a comment-stripped copy: the file's prose explains WHY each
+          # class is absent, and prose must not trip (or satisfy) the check.
+          sed 's/#.*$//' "$minimal" > /var/tmp/render-minimal-values-nocomments.yaml
+          scan=/var/tmp/render-minimal-values-nocomments.yaml
+          # Explicit release-coupled images: the chart derives both from its
+          # own appVersion, so the file names neither repository nor tag nor
+          # digest.
+          for token in 'image:' 'repository:' 'tag:' 'digest:'; do
+            if grep -Fq "$token" "$scan"; then
+              echo "::error::the minimal fixture must not restate an image ($token)" >&2
+              exit 1
+            fi
+          done
+          # A hand-authored instance config / executor profile / Forge auth /
+          # credential map / reconcile block: the standard section and the
+          # chart derive all of these from the single sources above.
+          for token in 'instanceConfig' 'executor-profile' 'executorProfile' \
+            'forgeAuth' 'credentials:' 'reconcile:' 'controllerRoot' 'volumeClaims'; do
+            if grep -Fq "$token" "$scan"; then
+              echo "::error::the minimal fixture must not author $token" >&2
+              exit 1
+            fi
+          done
+          # Hand-authored standard route backend plumbing — the chart builds
+          # the rules; only hostnames and parentRefs are operator facts.
+          for token in 'raw:' 'backendRefs' 'PathPrefix' 'urlRewrite' 'value: /'; do
+            if grep -Fq "$token" "$scan"; then
+              echo "::error::the minimal fixture must not author route plumbing ($token)" >&2
+              exit 1
+            fi
+          done
+          # Duplicated worker resources / TTL, and explicit listener/Service
+          # ports: all chart-owned defaults here.
+          for token in 'resources:' 'ttl' 'port:' 'targetPort'; do
+            if grep -Fq "$token" "$scan"; then
+              echo "::error::the minimal fixture must not restate $token" >&2
+              exit 1
+            fi
+          done
+
+          # ── the chart-supplied defaults actually reach the workload ──
+          app_version="$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2; exit}' "$chart/Chart.yaml")"
+          # Controller main container renders the release coordinate with no
+          # image values in the file.
+          grep -q "image: ghcr.io/misospace/pr-reviewer-controller:$app_version$" /var/tmp/render-minimal.yaml
+          # Worker image, resources, and TTL arrive as typed chart defaults.
+          grep -A1 'name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-minimal.yaml \
+            | grep "ghcr.io/misospace/pr-reviewer-worker:$app_version" > /dev/null
+          grep -A1 'name: PR_REVIEWER_KUBERNETES_DEPLOYMENT_DEFAULTS' /var/tmp/render-minimal.yaml \
+            | grep -E 'resources.*ttlSecondsAfterFinished' > /dev/null
+          # The two operator claims become the derived worker mappings; no
+          # operator-authored mapping appears in the file.
+          grep -A1 'name: PR_REVIEWER_KUBERNETES_SHARED_VOLUMES' /var/tmp/render-minimal.yaml \
+            | grep 'pr-reviewer-runs.*controllerRoot.*\/var\/lib\/pr-reviewer\/runs.*pr-reviewer-workspace-cache' > /dev/null
+          # Listener and Service ports follow the chart defaults (8080 intake,
+          # 8081 admin) without any port in the file.
+          grep -A1 'name: PR_REVIEWER_WEBHOOK_PORT' /var/tmp/render-minimal.yaml | grep 'value: "8080"' > /dev/null
+          grep -A1 'name: PR_REVIEWER_ADMIN_PORT' /var/tmp/render-minimal.yaml | grep 'value: "8081"' > /dev/null
+          # The ordinary topology renders end to end: two derived Services,
+          # one HTTPRoute with the dashboard + intake rules, a derived
+          # ServiceMonitor on the admin port, and the namespace-scoped worker
+          # RBAC (never a ClusterRole).
+          [ "$(grep -c '^kind: Service$' /var/tmp/render-minimal.yaml)" -eq 2 ]
+          grep -q '^kind: HTTPRoute$' /var/tmp/render-minimal.yaml
+          for path in /hook /admin /dashboard; do grep -Fq "value: $path" /var/tmp/render-minimal.yaml; done
+          grep -q '^kind: ServiceMonitor$' /var/tmp/render-minimal.yaml
+          grep -q 'port: 8081' /var/tmp/render-minimal.yaml
+          grep -q '^kind: Role$' /var/tmp/render-minimal.yaml
+          if grep -q '^kind: ClusterRole' /var/tmp/render-minimal.yaml; then
+            echo "::error::the minimal fixture must stay namespace-scoped (no ClusterRole)" >&2
+            exit 1
+          fi
+          # The two operator PVCs are consumed, not recreated: the chart adds
+          # no runs/workspace-cache claim of its own here.
+          awk '/^kind: Deployment$/,0' /var/tmp/render-minimal.yaml | grep 'claimName: pr-reviewer-runs' > /dev/null
+          awk '/^kind: Deployment$/,0' /var/tmp/render-minimal.yaml | grep 'claimName: pr-reviewer-workspace-cache' > /dev/null
+
+          # ── explicit overrides stay first-class ───────────────────────
+          # A separate advanced posture proves an operator can still pin the
+          # release coordinate exactly: the same minimal intent plus an
+          # exact-byte controller digest renders repository@digest.
+          helm template pr-reviewer "$chart" --namespace pr-reviewer -f "$minimal" \
+            --set-string controller.controllers.main.containers.main.image.digest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+            > /var/tmp/render-minimal-pinned.yaml
+          grep -q "image: ghcr.io/misospace/pr-reviewer-controller@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$" \
+            /var/tmp/render-minimal-pinned.yaml
+
+      - name: kubeconform rendered output
+        # kubeconform ships no maintained GitHub action; run the pinned
+        # release binary with its CHECKSUMS-verified tarball instead. The
+        # default schema repo covers no CRDs, so the derived standard-mode
+        # HTTPRoute (#1768) is validated against a SHA-pinned CRD catalog
+        # instead of being skipped; ServiceMonitor stays skipped (no
+        # chart-owned schema contract).
+        run: |
+          set -euo pipefail
+          version=v0.8.0
+          checksum=9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+          crd_catalog_rev=04af58d740718c4dc719441bf39fb284c784f4a8
+          crd_catalog="https://raw.githubusercontent.com/datreeio/CRDs-catalog/${crd_catalog_rev}/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+          cd "$(mktemp -d)"
+          curl -sSLo kubeconform.tar.gz "https://github.com/yannh/kubeconform/releases/download/${version}/kubeconform-linux-amd64.tar.gz"
+          echo "${checksum}  kubeconform.tar.gz" | sha256sum --check --strict
+          tar -xzf kubeconform.tar.gz kubeconform
+          ./kubeconform -strict -skip ServiceMonitor \
+            -schema-location default -schema-location "$crd_catalog" \
+            -summary /var/tmp/render-controller-only.yaml
+          ./kubeconform -strict -skip ServiceMonitor \
+            -schema-location default -schema-location "$crd_catalog" \
+            -summary /var/tmp/render-kubernetes-executor.yaml
+          ./kubeconform -strict -skip ServiceMonitor \
+            -schema-location default -schema-location "$crd_catalog" \
+            -summary /var/tmp/render-standard.yaml
+          ./kubeconform -strict -skip ServiceMonitor \
+            -schema-location default -schema-location "$crd_catalog" \
+            -summary /var/tmp/render-standard-config.yaml
+          ./kubeconform -strict -skip ServiceMonitor \
+            -schema-location default -schema-location "$crd_catalog" \
+            -summary /var/tmp/render-minimal.yaml
